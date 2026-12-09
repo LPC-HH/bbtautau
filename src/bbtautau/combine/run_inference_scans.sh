@@ -6,7 +6,7 @@ inj=""
 param="kl"
 unblinded="False"
 xsec="False"
-card_base="combined_"
+card_base="combined_nomasks"  # pass/fail cards only, no MCBlinded copies (as HH4b; dhi applies no masks)
 while getopts ":p:is:uxd:" opt; do
   case $opt in
     p)
@@ -43,7 +43,7 @@ if [[ "$syst" == "full" ]]; then
 elif [[ "$syst" == "bkgd" ]]; then
     frozen="--frozen-parameters allConstrainedNuisances"
 elif [[ "$syst" == "stat" ]]; then
-    frozen="--frozen-parameters allConstrainedNuisances,var{CMS_bbbb_hadronic_tf_dataResidual.*}"
+    frozen="--frozen-parameters allConstrainedNuisances,var{CMS_bbtautau_boosted_tf_dataResidual.*}"
 else
     echo "Invalid syst argument"
     exit 1
@@ -68,10 +68,10 @@ fi
 card_dir=./
 datacards="${card_dir}/${card_base}.txt${inj}"
 model=hh_model_run23.model_boosted_run23
-campaign="62 fb$^{-1}$ (13.6 TeV)"
+campaign="171 fb$^{-1}$ (13.6 TeV)"  # 2022-2024
 
 export DHI_CMS_POSTFIX="Supplementary"
-law run PlotUpperLimits \
+law run PlotUpperLimits --workers "${DHI_WORKERS:-1}" \
     --version dev  \
     --datacards "$datacards" \
     --hh-model "$model" \

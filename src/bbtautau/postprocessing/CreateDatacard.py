@@ -162,14 +162,6 @@ parser.add_argument(
     help='Per-channel TF orders: JSON file path or inline JSON. Format: {"ggfbbtt": {"hh": 0, "he": 1, "hm": 0}, "vbfbbtt": {...}}. Overrides --nTF when set.',
 )
 parser.add_argument(
-    "--regions",
-    default=["pass"],
-    nargs="*",
-    type=str,
-    help="regions for which to make cards",
-    choices=["pass"],
-)
-parser.add_argument(
     "--region",
     default="sr",
     choices=["sr", "vr"],
@@ -291,22 +283,14 @@ MCB_LABEL = "MCBlinded"
 qcd_data_key = "qcd_datadriven"
 blind_window = SHAPE_VAR["blind_window"]
 
-# if args.nTF is None:
-#     if args.regions == "all":
-#         args.nTF = [0, 0, 0, 0]
-#     else:
-#         args.nTF = [0]
-
 print("Transfer factors:", args.nTF)
 if nTF_per_channel is not None:
     print("Per-channel TF orders (overrides --nTF):", nTF_per_channel)
 
-signal_regions = ["pass"] if args.regions == "pass" else args.regions
-if VR_MODE:
-    # fit-role key of the VR pass region (from template "vr", see fit_role_templates); note
-    # "pass" in "vrpass" is True, so it is treated as a pass region everywhere below (signal
-    # kept, pass_only systs - none active in the VR)
-    signal_regions = ["vrpass"]
+# Card pass region(s) (fit-role keys, see fit_role_templates). VR fit: "vrpass" (from template
+# "vr"); note "pass" in "vrpass" is True, so it is treated as a pass region everywhere below
+# (signal kept, pass_only systs - none active in the VR).
+signal_regions = ["vrpass"] if VR_MODE else ["pass"]
 
 
 def card_region(region: str) -> str:
