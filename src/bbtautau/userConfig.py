@@ -118,9 +118,12 @@ SIGNAL_ORDERING = ["ggfbbtt", "vbfbbtt"]  # order of applying selection and veto
 # Loose cut L of the CR/VR (Regions.build_validation_regions): bb, glopart tt and, in BDT mode
 # only, the channel's ggF BDT score ("bdt", added 2026-10-27).
 VR_LOOSE_CUTS: dict[str, dict[str, float]] = {
-    "hh": {"txbb": 0.4, "txtt": 0.4, "bdt": 0.4},
-    "hm": {"txbb": 0.4, "txtt": 0.4, "bdt": 0.4},
-    "he": {"txbb": 0.4, "txtt": 0.4, "bdt": 0.4},
+    # 2026-11-27: txbb 0.4 (intermediate TXbb cut between preselection and SR, against bb-mass
+    # sculpting), txtt/bdt 0.3 (were 0.4; 0.3 everywhere was tried on 2026-11-25);
+    # skim floors (26Nov3 light skims): TXbb >= 0.3, TXtt >= 0.2
+    "hh": {"txbb": 0.4, "txtt": 0.3, "bdt": 0.3},
+    "hm": {"txbb": 0.4, "txtt": 0.3, "bdt": 0.3},
+    "he": {"txbb": 0.4, "txtt": 0.3, "bdt": 0.3},
 }
 
 # Lower bound on the SR cuts scanned by the SensitivityStudy grid search, on both axes (bb
