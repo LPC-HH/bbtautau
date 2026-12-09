@@ -7,6 +7,8 @@ Authors: Raghav Kansal, Ludovico Mori
 from __future__ import annotations
 
 import copy
+import dataclasses
+import re
 import warnings
 from collections.abc import Iterable
 from pathlib import Path
@@ -24,10 +26,20 @@ from joblib import Parallel, delayed
 from bbtautau.HLTs import HLTs
 from bbtautau.postprocessing import Samples
 from bbtautau.postprocessing.bbtautau_types import Channel, LoadedSample
-from bbtautau.postprocessing.bdt_config import BDT_CONFIG
-from bbtautau.postprocessing.bdt_utils import compute_or_load_bdt_preds
+from bbtautau.postprocessing.bdt_utils import (
+    DATASET_ID_COLUMN,
+    compute_or_load_bdt_preds,
+    dataset_id,
+)
 from bbtautau.postprocessing.Samples import CHANNELS
-from bbtautau.userConfig import BDT_EVAL_DIR, DATA_PATHS, LEPTON_CONE_DR, MODEL_DIR
+from bbtautau.userConfig import (
+    APPLY_BB_JMSR,
+    BDT_EVAL_DIR,
+    DATA_PATHS,
+    LEPTON_CONE_DR,
+    MODEL_DIR,
+    TRIGGER_MATCH_LEG2,
+)
 
 base_filters_default = [
     [
@@ -224,6 +236,7 @@ def get_columns(
     vbf: bool = True,
     all_hlts: bool = False,
     gen_leptons=False,
+    trig_match=False,
 ):
     """
     Build per-sample-type column lists for :func:`load_samples`.
@@ -314,6 +327,7 @@ def get_columns(
             ("MuonPhi", 2),
             ("Muoncharge", 2),
             ("MuonMass", 2),
+            ("TauPt", 2),  # ditau trigger SF
         ]
 
     if vbf:
@@ -323,6 +337,20 @@ def get_columns(
             ("VBFJetPhi", 2),
             ("VBFJetMass", 2),
         ]
+
+    if trig_match or TRIGGER_MATCH_LEG2:  # leg-2 match flags, one per stored lepton/tau slot
+        columns_data += [(col, 2) for col in LEG2_MATCH_COLS.values()]
+
+    if trig_match:
+        columns_data += [
+            ("TriggerObjectMatched_ak8FatJet0", 4),
+            ("TriggerObjectMatched_ak8FatJet1", 4),
+            ("TriggerObjectPt", 4),
+            ("TriggerObjectEta", 4),
+            ("TriggerObjectPhi", 4),
+            ("TriggerObjectBit", 4),
+        ]
+
     if other:
         columns_data += [
             ("nFatJets", 1),
@@ -395,6 +423,185 @@ def get_columns(
     return columns
 
 
+# ---------------------------------------------------------------------------------------------
+# Stitching of the open-ended 2024 V->qq samples (method: HH4b 0b1c94f, PtqqStitch(mode="range")).
+#
+# The 2024 (Summer24, NanoAOD v15) {W,Z}to2Q-2Jets_PTQQ-X samples are generated with LHE V pT > X
+# and NO upper edge, so they overlap; summing them double counts V->qq above 200 GeV. (2022-2023
+# have closed PTQQ-XtoY bins and are not touched.) Here each sample keeps only the events with
+# LHE V pT (GenVLHEPt) in its own range [X, next threshold) (the highest: >= X), and is normalised
+# to sigma_X x f, f = its fraction of generated events (sum of genWeight) in that range, using the
+# skimmer's per-LHE-V-pT-bin totals (bbtautauSkimmer.lhevpt_totals, over all generated events).
+#
+# After boostedhh's _normalize_weights, the events of the range sum to sigma_X L F, with
+# F = sum_range np_nominal_lhevpt / np_nominal (np includes pileup/PS weights, so F != f), hence
+# the weights are multiplied by f / F. A norm-preserving variation s normalised by its own total
+# np_s gets f / F_s (F_s from np_s_lhevpt), so it keeps the same normalisation as the nominal.
+#
+# Wto2Q-2Jets_PTQQ-600 (2024) is not used (range None: all its events are dropped): it was
+# generated with the LHE V pT filter at 400 GeV, not 600 (INVALID in DAS, as found in HH4b; here
+# 49% of its generated events have LHE V pT in [400, 600)). W above 400 GeV comes from W-400 alone.
+# ---------------------------------------------------------------------------------------------
+PTQQ_STITCH_RANGES = {
+    "2024": {
+        "Wto2Q-2Jets_PTQQ-100": (100.0, 200.0),
+        "Wto2Q-2Jets_PTQQ-200": (200.0, 400.0),
+        "Wto2Q-2Jets_PTQQ-400": (400.0, np.inf),
+        "Wto2Q-2Jets_PTQQ-600": None,
+        "Zto2Q-2Jets_PTQQ-100": (100.0, 200.0),
+        "Zto2Q-2Jets_PTQQ-200": (200.0, 400.0),
+        "Zto2Q-2Jets_PTQQ-400": (400.0, 600.0),
+        "Zto2Q-2Jets_PTQQ-600": (600.0, np.inf),
+    }
+}
+LHEVPT_EDGES = np.arange(0.0, 2001.0, 10.0)  # = bbtautauSkimmer.LHEVPT_EDGES
+LHEVPT_COLUMN = "GenVLHEPt"
+
+
+def needs_ptqq_stitch(year: str, dataset: str) -> bool:
+    return dataset in PTQQ_STITCH_RANGES.get(year, {})
+
+
+def apply_ptqq_stitch(
+    events: pd.DataFrame, year: str, dataset: str, totals: dict, own_total: Iterable[str] = ()
+) -> pd.DataFrame:
+    """Range stitch of one open-ended 2024 PTQQ sample (see the comment above); a no-op for any
+    other dataset. Call after boostedhh's ``_normalize_weights``. ``own_total``: the variation
+    labels (e.g. "pileupUp") that ``_normalize_weights`` divided by their own np_<label>.
+    Returns the events in the sample's LHE V pT range, with rescaled weights."""
+    if not needs_ptqq_stitch(year, dataset):
+        return events
+    if PTQQ_STITCH_RANGES[year][dataset] is None:
+        print(f"PTQQ stitch {year} {dataset}: sample not used, all its events dropped")
+        return events.iloc[:0]
+    lo, hi = PTQQ_STITCH_RANGES[year][dataset]
+
+    # totals bins: [0] underflow, [k] = [edges[k-1], edges[k]), [-1] overflow (>= 2000)
+    k_lo = int(np.searchsorted(LHEVPT_EDGES, lo, side="right"))
+    k_hi = (
+        len(LHEVPT_EDGES) + 1 if np.isinf(hi) else int(np.searchsorted(LHEVPT_EDGES, hi, "right"))
+    )
+    if "genweight_lhevpt" not in totals:
+        raise ValueError(f"{dataset}: no per-LHE-V-pT-bin totals in the pickles, cannot stitch")
+    gen = np.asarray(totals["genweight_lhevpt"], dtype=np.float64)
+    f = gen[k_lo:k_hi].sum() / gen.sum()
+
+    factor = {}
+    for label in ["nominal", *own_total]:
+        per_bin = np.asarray(totals[f"np_{label}_lhevpt"], dtype=np.float64)
+        factor[label] = f / (per_bin[k_lo:k_hi].sum() / totals[f"np_{label}"])
+
+    v = events[LHEVPT_COLUMN].to_numpy().reshape(len(events), -1)[:, 0]
+    events = events.loc[(v >= lo) & (v < hi)].reset_index(drop=True)
+
+    # every xsec-scaled weight column (not the unscaled "weight_noxsec"/"weight_nonorm" checks)
+    for col in events.columns.get_level_values(0).unique():
+        if col in {"weight", "finalWeight"} or (
+            col.startswith("weight_") and "noxsec" not in col and "nonorm" not in col
+        ):
+            label = col.removeprefix("weight_")
+            events[col] = events[col].to_numpy() * factor.get(label, factor["nominal"])
+
+    print(
+        f"PTQQ stitch {year} {dataset}: LHE V pT [{lo:g}, {hi:g}), f={f:.4g}, "
+        f"factor={factor['nominal']:.4g}, {len(events)} events kept"
+    )
+    return events
+
+
+# 2022-2023 W->qq PTQQ: the XSDB cross sections used at skim time (boostedhh xsecs.py) are 2x the
+# physical ones, because the MadGraph cards list each W charge twice (HH4b commit 0b1c94f). Seen
+# here too: the 2022 bins sum to ~2.05x the 2024 W->qq cross section above the same V pT. Applied
+# at load time (the skims are not changed); to re-check if the samples/gridpacks get fixed.
+W_XSEC_FIX_YEARS = ("2022", "2022EE", "2023", "2023BPix")
+W_XSEC_FIX_FACTOR = 0.5
+
+
+def apply_w_xsec_correction(events: pd.DataFrame, year: str, dataset: str) -> pd.DataFrame:
+    """Scale the xsec-normalised weights of 2022-2023 Wto2Q-2Jets_PTQQ-* by W_XSEC_FIX_FACTOR."""
+    if year not in W_XSEC_FIX_YEARS or not dataset.startswith("Wto2Q-2Jets_PTQQ-"):
+        return events
+    # same columns as apply_ptqq_stitch: every xsec-scaled weight, not weight_noxsec / weight_nonorm
+    for col in events.columns.get_level_values(0).unique():
+        if col in {"weight", "finalWeight"} or (
+            col.startswith("weight_") and "noxsec" not in col and "nonorm" not in col
+        ):
+            events[col] = events[col] * W_XSEC_FIX_FACTOR
+    return events
+
+
+def _own_total_labels(events: pd.DataFrame, weight_shifts) -> list[str]:
+    """Variations that boostedhh's ``_normalize_weights`` divides by their own np_<label>."""
+    if not weight_shifts:
+        return []
+    return [
+        wvar + shift
+        for wvar in weight_shifts
+        if f"weight_{wvar}Up" in events and wvar in utils.norm_preserving_weights
+        for shift in ["Up", "Down"]
+    ]
+
+
+def load_sample_with_dataset_id(
+    sample: Sample,
+    year: str,
+    paths: dict[str],
+    filters: list = None,
+) -> pd.DataFrame | None:
+    """``boostedhh.utils.load_sample``, plus a per-event column ``bdt_utils.DATASET_ID_COLUMN``
+    identifying the dataset directory each event comes from (``bdt_utils.dataset_id``; part of
+    the BDT event identifiers, since (luminosityBlock, event) repeat across MC datasets).
+
+    Loads the datasets matched by ``sample`` one at a time, in the order and from the path that
+    ``load_sample`` uses, so the events are the same as ``load_sample(sample, ...)``.
+    """
+    if sample.isData:
+        sample_paths = paths["data"]
+    elif sample.isSignal:
+        sample_paths = paths["signal"]
+    else:
+        sample_paths = paths["bg"]
+    if not isinstance(sample_paths, list):
+        sample_paths = [sample_paths]
+
+    # same directory search as load_sample: the first path with a matching dataset
+    datasets = []
+    for sp in sample_paths:
+        datasets = [
+            d.name for d in (Path(sp) / year).iterdir() if sample.get_selector(year).match(d.name)
+        ]
+        if datasets:
+            break
+
+    events_list = []
+    for dataset in datasets:
+        single = dataclasses.replace(sample, selector=f"^{re.escape(dataset)}$")
+        stitch = needs_ptqq_stitch(year, dataset) and not sample.isData
+        extra_col = utils.format_columns([(LHEVPT_COLUMN, 1)])
+        if stitch and single.load_columns is not None and extra_col[0] not in single.load_columns:
+            # the stitch needs the LHE V pT; loaded for this dataset only, dropped afterwards
+            single.load_columns = single.load_columns + extra_col
+        else:
+            extra_col = []
+        events = utils.load_sample(single, year, paths, filters)
+        if events is None:
+            continue
+        if stitch:
+            totals = utils.get_pickles(Path(sp) / year / dataset / "pickles", year, dataset)
+            own_total = _own_total_labels(
+                events, single.weight_shifts if single.variations else None
+            )
+            events = apply_ptqq_stitch(events, year, dataset, totals["totals"], own_total)
+            if extra_col:
+                events = events.drop(columns=LHEVPT_COLUMN, level=0)
+        if not sample.isData:
+            events = apply_w_xsec_correction(events, year, dataset)
+        events[DATASET_ID_COLUMN] = dataset_id(year, dataset)
+        events_list.append(events)
+
+    return pd.concat(events_list) if events_list else None
+
+
 def load_samples(
     year: str,
     paths: dict[str],
@@ -411,6 +618,7 @@ def load_samples(
     multithread: bool = True,
     loader_n_jobs: int | None = None,
     restrict_signal_to_channel_gen: bool = True,
+    split_signals_by_channel: bool = True,
     load_systematics: bool = False,
     weight_sources: tuple = (),
     background_keys: Iterable[str] | None = None,
@@ -437,7 +645,8 @@ def load_samples(
     additional_samples : dict[str, Sample], optional
         Dictionary of additional samples to load, without overriding the default samples. Useful when not using `samples` arg, and taking channel-specific samples from `CHANNELS`.
     restrict_data_to_channel : bool, optional
-        If True, restricts data loading to samples associated only with the specified channels (default: True). Practical to be used without providing samples.
+        If True, loads only the data samples of the specified channels (the union over them;
+        default: True). Practical to be used without providing samples.
     filters_dict : dict[str, list[list[tuple]]], optional
         Dictionary of filter definitions to be applied per sample type. If not provided or not a dictionary, no filters are applied.
     load_columns : dict[str, list[tuple]], optional
@@ -460,6 +669,11 @@ def load_samples(
         data/background. Used by the final-template and sensitivity-optimization paths
         (`postprocessing.py`, `SensitivityStudy.py`) to avoid losing/hiding signal that migrates
         across channels at reco level. See untracked_utils channel migration diagnostic notebook.
+    split_signals_by_channel : bool, optional
+        If True (default), each signal is copied per channel as `f"{signal}{channel.key}"` (see
+        `restrict_signal_to_channel_gen`). If False, each signal is kept once, unsplit, under its
+        own key (moved to the end of the dict, where the per-channel copies would be); used by
+        `load_data_all_channels`, with `split_channel` making the per-channel copies later.
 
     Returns
     -------
@@ -519,11 +733,10 @@ def load_samples(
         print("Note: samples are provided. Ignoring load_samples kwargs load_bgs, load_data.")
 
     if restrict_data_to_channel:
-        # remove unnecessary data samples
-        for channel in channels:
-            for key in Samples.DATASETS:
-                if (key in samples) and (key not in channel.data_samples):
-                    del samples[key]
+        # remove data samples not used by any of the channels
+        for key in Samples.DATASETS:
+            if key in samples and not any(key in channel.data_samples for channel in channels):
+                del samples[key]
 
     if additional_samples is not None:
         for key, sample in additional_samples.items():
@@ -553,7 +766,7 @@ def load_samples(
                 defer_filters=defer_systematic_filters,
                 skip_empty_mc_subsamples=skip_empty_mc_subsamples,
             )
-        return utils.load_sample(sample, year, paths, filters)
+        return load_sample_with_dataset_id(sample, year, paths, filters)
 
     if multithread:
         if not loaded_samples:
@@ -606,6 +819,9 @@ def load_samples(
             print(f"  Available keys in events_dict: {list(events_dict.keys())}")
             print(f"  Signals requested: {signals}")
             continue
+        if not split_signals_by_channel:
+            events_dict[signal] = events_dict.pop(signal)
+            continue
         for channel in channels:
             if not loaded_samples:
                 # quick fix due to old naming still in samples
@@ -634,15 +850,19 @@ def load_samples(
     return events_dict
 
 
-def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel: Channel):
-    """Apply triggers to data and remove overlap between datasets due to multiple triggers fired in an event."""
+def trigger_masks_data(
+    events_dict: dict[str, LoadedSample], year: str, channel: Channel
+) -> dict[str, np.ndarray]:
+    """Trigger masks for the data samples of ``channel``, removing the overlap between datasets
+    due to multiple triggers fired in an event. Data samples not in ``channel.data_samples``
+    (e.g. other channels' PDs in ``load_data_all_channels``) get no mask."""
     ldataset = channel.lepton_dataset
 
     # storing triggers fired per dataset
     # "tau" PD is only present for channels whose menu has a Tau-dataset trigger
     # (currently only hh); hm/he dropped it (see Samples.py data_samples).
     trigdict = {"jetmet": {}}
-    if "tau" in events_dict:
+    if "tau" in events_dict and "tau" in channel.data_samples:
         trigdict["tau"] = {}
     if channel.isLepton:
         trigdict[ldataset] = {}
@@ -662,11 +882,13 @@ def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel
         channel.menu_triggers(year, data_only=True),
     )
 
+    masks = {}
     for key, d in trigdict.items():
         d["jets"] = np.sum([events_dict[key].get_var(hlt) for hlt in jet_triggers], axis=0).astype(
             bool
         )
         if key == "jetmet":
+            masks[key] = d["jets"]
             continue
 
         d["taus"] = np.sum([events_dict[key].get_var(hlt) for hlt in tau_triggers], axis=0).astype(
@@ -675,6 +897,7 @@ def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel
         d["taunojets"] = ~d["jets"] & d["taus"]
 
         if key == "tau":
+            masks[key] = d["taunojets"]
             continue
 
         if channel.isLepton:
@@ -683,15 +906,99 @@ def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel
             ).astype(bool)
 
             d[f"{ldataset}noothers"] = ~d["jets"] & ~d["taus"] & d[ldataset]
+            masks[key] = d[f"{ldataset}noothers"]
 
-            events_dict[ldataset].apply_selection(trigdict[ldataset][f"{ldataset}noothers"])
+    return masks
 
-    # remove overlap
-    # print(trigdict["jetmet"])
 
-    events_dict["jetmet"].apply_selection(trigdict["jetmet"]["jets"])
-    if "tau" in events_dict:
-        events_dict["tau"].apply_selection(trigdict["tau"]["taunojets"])
+def trigger_masks(
+    events_dict: dict[str, LoadedSample],
+    year: str,
+    channel: Channel | None = None,
+) -> dict[str, np.ndarray]:
+    """Trigger masks per sample: MC = OR of the channel's menu triggers (of all channels if
+    ``channel`` is None, i.e. agnostic, used for BDT training); data = see
+    ``trigger_masks_data``."""
+
+    masks = {}
+    channels = CHANNELS.values() if channel is None else [channel]
+    for skey, sample in events_dict.items():
+        if not sample.sample.isData:
+            masks[skey] = np.sum(
+                [
+                    sample.get_var(hlt)
+                    for ch in channels
+                    for hlt in ch.menu_triggers(year, mc_only=True)
+                ],
+                axis=0,
+            ).astype(bool)
+
+    if any(sample.sample.isData for sample in events_dict.values()):
+        if channel is None:
+            raise ValueError("Channel is required to apply triggers to data")
+        masks.update(trigger_masks_data(events_dict, year, channel))
+
+    return masks
+
+
+# Leg-2 trigger-match flags of the skim per stored slot (2 slots, same order as the Muon* /
+# Electron* / Tau* columns). The flag already includes "path fired" (objects.trig_match_sel).
+LEG2_MATCH_COLS = {
+    "muiso24": "MuonTrigMatchMuon",
+    "ele30": "ElectronTrigMatchEGamma",
+    "ditau": "TauTrigMatchDiTau",
+}
+
+
+def _menu_fired(sample: LoadedSample, year: str, menu_key: str) -> np.ndarray:
+    """OR of the HLT path(s) of one ``HLTs.MENU`` key (data or MC variants)."""
+    kw = {"data_only": True} if sample.sample.isData else {"mc_only": True}
+    hlts = HLTs.resolve_menu(year, menu_key, **kw)
+    return np.sum([sample.get_var(hlt) for hlt in hlts], axis=0).astype(bool)
+
+
+def leg2_match_masks(
+    events_dict: dict[str, LoadedSample], year: str, channel: Channel
+) -> dict[str, np.ndarray]:
+    """Per sample: PNetBB fired OR (leg 2 fired AND matched), see userConfig.TRIGGER_MATCH_LEG2.
+
+    Matched: hm/he = the lepton assigned to the tautau jet (``m_mask`` / ``e_mask``, the lepton of
+    ``corrections._channel_lepton``; the leading stored one if none is assigned); hh = both leading
+    stored taus (slots 0 and 1, the taus of the ditau SF). PNetBB is not matched. Meant to be ANDed
+    with ``trigger_masks``, which keeps its data PD-overlap removal (a lepton / tau PD event is
+    then kept if leg 2 fired and matched and no jet trigger fired). Requires ``leptons_assignment``.
+    """
+    (leg2,) = (key for key in channel.hlt_menu if key != "pnetbb")
+    masks = {}
+    for key, sample in events_dict.items():
+        flags = sample.get_var(LEG2_MATCH_COLS[leg2]).reshape(len(sample.events), 2) == 1
+        if leg2 == "ditau":
+            matched = flags[:, 0] & flags[:, 1]
+        else:
+            lep_mask = sample.m_mask if leg2 == "muiso24" else sample.e_mask
+            idx = np.where(lep_mask.any(axis=1), np.argmax(lep_mask, axis=1), 0)
+            matched = flags[np.arange(len(idx)), idx]
+        masks[key] = _menu_fired(sample, year, "pnetbb") | (
+            _menu_fired(sample, year, leg2) & matched
+        )
+    return masks
+
+
+def apply_leg2_match(
+    events_dict: dict[str, LoadedSample], year: str, channel: Channel
+) -> dict[str, LoadedSample]:
+    """``events_dict`` with the ``leg2_match_masks`` selection (new dict, masks kept); unchanged
+    if ``TRIGGER_MATCH_LEG2`` is off."""
+    if not TRIGGER_MATCH_LEG2:
+        return events_dict
+    masks = leg2_match_masks(events_dict, year, channel)
+    return {key: sample.copy_from_selection(masks[key]) for key, sample in events_dict.items()}
+
+
+def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel: Channel):
+    """Apply triggers to data and remove overlap between datasets due to multiple triggers fired in an event."""
+    for key, mask in trigger_masks_data(events_dict, year, channel).items():
+        events_dict[key].apply_selection(mask)
 
     return events_dict
 
@@ -702,33 +1009,8 @@ def apply_triggers(
     channel: Channel | None = None,
 ):
     """Apply triggers in MC and data, and remove overlap between datasets."""
-
-    if channel is None:  # agnostic, used for BDT training
-        for _skey, sample in events_dict.items():
-            if not sample.sample.isData:
-                triggered = np.sum(
-                    [
-                        sample.get_var(hlt)
-                        for ch in CHANNELS.values()
-                        for hlt in ch.menu_triggers(year, mc_only=True)
-                    ],
-                    axis=0,
-                ).astype(bool)
-                sample.events = sample.events[triggered]
-    else:
-        # MC: apply only the triggers for the specific channel
-        for _skey, sample in events_dict.items():
-            if not sample.sample.isData:
-                triggered = np.sum(
-                    [sample.get_var(hlt) for hlt in channel.menu_triggers(year, mc_only=True)],
-                    axis=0,
-                ).astype(bool)
-                sample.events = sample.events[triggered]
-
-    if any(sample.sample.isData for sample in events_dict.values()):
-        if channel is None:
-            raise ValueError("Channel is required to apply triggers to data")
-        apply_triggers_data(events_dict, year, channel)
+    for key, mask in trigger_masks(events_dict, year, channel).items():
+        events_dict[key].apply_selection(mask)
 
     return events_dict
 
@@ -1354,7 +1636,15 @@ def load_data_channel(
 
         derive_variables(events_dict[year])
         bbtautau_assignment(events_dict[year], ttvsbb=ttvsbb)
+        if APPLY_BB_JMSR:  # bb-jet regressed-mass JMS/JMR (nominal correction + variations)
+            from bbtautau.postprocessing.corrections import apply_bb_jmsr
+
+            apply_bb_jmsr(events_dict[year])
         leptons_assignment(events_dict[year], dR_cut=LEPTON_CONE_DR)
+        # leg-2 trigger matching needs the selected lepton, known only now
+        events_dict[year] = apply_leg2_match(events_dict[year], year, channel)
+        if cutflow and TRIGGER_MATCH_LEG2:
+            cutflow.add_cut(events_dict[year], "Leg-2 trigger match", "finalWeight")
         derive_lepton_variables(events_dict[year])
         derive_vbf_variables(events_dict[year])
         if event_sfs:
@@ -1366,26 +1656,15 @@ def load_data_channel(
     # Load or compute BDT predictions for every requested model.
     if models is not None:
         for model in models:
-            if model not in BDT_CONFIG:
-                raise ValueError(f"Could not find config for modelname '{model}' in BDT_CONFIG")
-
-            model_signals = BDT_CONFIG[model].get("signals", [])
-            if not isinstance(model_signals, list) or len(model_signals) == 0:
-                raise ValueError(
-                    f"Model '{model}' has invalid 'signals' in config: {model_signals}. Expected a non-empty list."
-                )
-
-            n_folds = int(BDT_CONFIG[model].get("n_folds", 1))
             compute_or_load_bdt_preds(
                 events_dict=events_dict,
                 modelname=model,
                 model_dir=model_dir,
+                tt_pres=tt_pres,
                 channel=channel,
                 bdt_preds_dir=bdt_eval_dir,
-                tt_pres=tt_pres,
                 test_mode=test_mode,
                 at_inference=at_inference,
-                n_folds=n_folds,
                 unbiased_mc_eval=unbiased_mc_eval,
             )
 
@@ -1393,6 +1672,139 @@ def load_data_channel(
         return events_dict, cutflow
     else:
         return events_dict
+
+
+def load_data_all_channels(
+    years: list[str],
+    signals: list[str],
+    channels: list[Channel],
+    test_mode: bool,
+    tt_pres: bool,
+    ttvsbb: bool = True,
+    load_systematics: bool = False,
+    event_sfs: tuple = (),
+    weight_sources: tuple = (),
+    **kwargs,
+) -> dict[str, dict[str, LoadedSample]]:
+    """Load data for all years and signals once for several channels, with a priori channels.
+
+    Returns ``{year: {sample: LoadedSample}}`` with the data samples of all ``channels``, the HLT
+    columns of all their menus, each signal once (unsplit, key ``signal``), no trigger selection,
+    and the a priori ``lepton_channel`` assigned. ``split_channel`` then makes each channel's
+    events_dict from it, as ``load_data_channel`` + the ``lepton_channel`` selection would.
+    Supports neither the CHANNEL_ORDERING veto chain nor the gen-truth signal split.
+    """
+    events_dict = {}
+    for year in years:
+        filters_dict = base_filter(test_mode)
+
+        if tt_pres:
+            # agnostic (not channel dependent), as in load_data_channel
+            filters_dict = tt_filters(in_filters=filters_dict, num_fatjets=3, qcd_only=False)
+
+        columns = get_columns(year, hlts_channels=channels)
+
+        events_dict[year] = load_samples(
+            year=year,
+            paths=DATA_PATHS[year],
+            signals=signals,
+            channels=channels,
+            filters_dict=filters_dict,
+            load_columns=columns,
+            restrict_data_to_channel=True,
+            loaded_samples=True,
+            multithread=True,
+            split_signals_by_channel=False,
+            load_systematics=load_systematics,
+            weight_sources=weight_sources,
+            **kwargs,
+        )
+
+        derive_variables(events_dict[year])
+        bbtautau_assignment(events_dict[year], ttvsbb=ttvsbb)
+        if APPLY_BB_JMSR:  # bb-jet regressed-mass JMS/JMR (nominal correction + variations)
+            from bbtautau.postprocessing.corrections import apply_bb_jmsr
+
+            apply_bb_jmsr(events_dict[year])
+        leptons_assignment(events_dict[year], dR_cut=LEPTON_CONE_DR)
+        derive_lepton_variables(events_dict[year])
+        derive_vbf_variables(events_dict[year])
+        assign_lepton_channel(events_dict[year])
+        if event_sfs:  # channel-agnostic, as in load_data_channel
+            from bbtautau.postprocessing.systematics import apply_event_sfs
+
+            for sample in events_dict[year].values():
+                apply_event_sfs(sample, event_sfs)
+
+    return events_dict
+
+
+def split_channel(
+    events_dict: dict[str, dict[str, LoadedSample]],
+    channel: Channel,
+    tt_pres: bool,
+    test_mode: bool,
+    models: list[str] | None = None,
+    model_dir: Path = MODEL_DIR,
+    bdt_eval_dir: Path = BDT_EVAL_DIR,
+    select_lepton_channel: bool = True,
+    **bdt_kwargs,
+) -> dict[str, dict[str, LoadedSample]]:
+    """``channel``'s events from the output of ``load_data_all_channels`` (not modified): its
+    trigger selection, its data samples, signals renamed to ``f"{signal}{channel.key}"``, the BDT
+    predictions with the channel's cache, then the a priori ``lepton_channel`` selection (skipped
+    with ``select_lepton_channel=False``: postprocessing.py makes it per systematic view, so events
+    migrating into the channel in a shifted view are kept)."""
+    channel_events_dict = {}
+    for year, year_events in events_dict.items():
+        channel_samples = {
+            key: sample
+            for key, sample in year_events.items()
+            if not sample.sample.isData or key in channel.data_samples
+        }
+        masks = trigger_masks(channel_samples, year, channel)
+        if TRIGGER_MATCH_LEG2:
+            match = leg2_match_masks(channel_samples, year, channel)
+            masks = {key: mask & match[key] for key, mask in masks.items()}
+        channel_events_dict[year] = {}
+        for key, sample in channel_samples.items():
+            channel_sample = sample.copy_from_selection(masks[key])
+            if sample.sample.isSignal:  # same key and Sample as in load_samples
+                channel_sample.sample = Samples.SAMPLES[f"{key}{channel.key}"]
+                channel_events_dict[year][f"{key}{channel.key}"] = channel_sample
+            else:
+                channel_events_dict[year][key] = channel_sample
+        print(
+            f"{channel.key} {year} events after triggers:",
+            {key: len(sample.events) for key, sample in channel_events_dict[year].items()},
+        )
+
+    if models is not None:
+        # The channel's events are copies (boolean-mask indexing), but pandas flags adding the
+        # BDT columns to them as a possible chained assignment while the union is alive: known
+        # false positive (see assign_production_mode).
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.SettingWithCopyWarning)
+            for model in models:
+                compute_or_load_bdt_preds(
+                    events_dict=channel_events_dict,
+                    modelname=model,
+                    model_dir=model_dir,
+                    tt_pres=tt_pres,
+                    channel=channel,
+                    bdt_preds_dir=bdt_eval_dir,
+                    test_mode=test_mode,
+                    **bdt_kwargs,
+                )
+
+    if select_lepton_channel:
+        for year_events in channel_events_dict.values():
+            for key, sample in year_events.items():
+                year_events[key] = sample.copy_from_selection(
+                    sample.get_var("lepton_channel") == channel.key
+                )
+
+    return channel_events_dict
 
 
 def singleVarHist(
@@ -1662,7 +2074,6 @@ def prepare_systematic_view(events_dict, shift, year, channel, args, models):
                 bdt_preds_dir=BDT_EVAL_DIR,
                 tt_pres=args.tt_pres,
                 test_mode=args.test_mode,
-                n_folds=int(BDT_CONFIG[model].get("n_folds", 1)),
                 unbiased_mc_eval=False,
                 jshift=shift,
             )
@@ -1677,6 +2088,8 @@ def prepare_systematic_view(events_dict, shift, year, channel, args, models):
     if args.a_priori_channels:
         assign_lepton_channel(view)
         view = filter_samples_by_column(view, "lepton_channel", channel.key)
+    if shift:  # leg-2 match with this view's selected lepton (nominal: done at loading)
+        view = apply_leg2_match(view, year, channel)
     if args.a_priori_production_mode is not None:
         assign_production_mode(
             view,
@@ -1685,4 +2098,18 @@ def prepare_systematic_view(events_dict, shift, year, channel, args, models):
             args.vbf_mjj_cut,
             args.vbf_deta_cut,
         )
+    if getattr(args, "trigger_sf", False):
+        # Trigger SF on this view's channel events and (re-assigned, shifted) bb/tt jets, after the
+        # event SFs. A shifted view starts from a copy of the nominal pool: with --event-sfs,
+        # apply_event_sfs already rebuilt finalWeight without the trigger SF; otherwise undo the
+        # copied nominal SF via the weight it was applied to.
+        from bbtautau.postprocessing import corrections
+
+        for sample in view.values():
+            if sample.sample.isData or not len(sample.events):
+                continue
+            rebuilt = bool(shift and args.event_sfs)
+            if not rebuilt and corrections.TRIGGER_SF_BASE_COL in sample.events:
+                sample.events["finalWeight"] = sample.get_var(corrections.TRIGGER_SF_BASE_COL)
+            corrections.apply_trigger_sfs(sample, year, channel)
     return view

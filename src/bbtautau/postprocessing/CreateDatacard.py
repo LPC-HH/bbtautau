@@ -46,8 +46,6 @@ from bbtautau.postprocessing.Samples import (
     CHANNELS,
     SIGNALS,
     SM_SIGNALS,
-    sig_keys_ggf,
-    sig_keys_vbf,
     single_h_keys,
     ttbar_keys,
 )
@@ -125,12 +123,6 @@ parser.add_argument(
 parser.add_argument(
     "--min-qcd-val", default=1e-3, type=float, help="clip the pass QCD to above a minimum value"
 )
-
-# NOTE: --only-sm does NOT filter which signal processes are written into the datacards.
-# The signal processes are controlled by --sigs (default: SIGNALS from `postprocessing/Samples.py`).
-# This flag only restricts some nuisance assignments by redefining `sig_keys_ggf`/`sig_keys_vbf` below.
-add_bool_arg(parser, "only-sm", "Only add SM HH samples", default=False)
-
 parser.add_argument(
     "--sigs",
     default=SM_SIGNALS,
@@ -168,14 +160,6 @@ parser.add_argument(
     default=None,
     type=str,
     help='Per-channel TF orders: JSON file path or inline JSON. Format: {"ggfbbtt": {"hh": 0, "he": 1, "hm": 0}, "vbfbbtt": {...}}. Overrides --nTF when set.',
-)
-parser.add_argument(
-    "--regions",
-    default=["pass"],
-    nargs="*",
-    type=str,
-    help="regions for which to make cards",
-    choices=["pass"],
 )
 parser.add_argument(
     "--region",
@@ -221,7 +205,14 @@ add_bool_arg(
     parser,
     "txbb-sf",
     "Add per-pT-bin TXbb SF shape nuisances (templates must be made with postprocessing.py --txbb-sf)",
-    default=False,
+    default=True,
+)
+add_bool_arg(
+    parser,
+    "trigger-sf",
+    "Add trigger SF shape nuisances, pnetbb leg + one per second leg (templates must be made with "
+    "postprocessing.py --trigger-sf)",
+    default=True,
 )
 add_bool_arg(
     parser,
@@ -230,15 +221,23 @@ add_bool_arg(
     "and add one correlated asymmetric lnN from --tautau-sf-unc-{up,down}",
     default=False,
 )
-parser.add_argument("--tautau-sf-value", type=float, default=1.0, help="tautau SF central value")
+parser.add_argument("--tautau-sf-value", type=float, default=0.808, help="tautau SF central value")
 parser.add_argument(
-    "--tautau-sf-unc-up", type=float, default=0.2, help="absolute up uncertainty on the tautau SF"
+    "--tautau-sf-unc-up", type=float, default=0.039, help="absolute up uncertainty on the tautau SF"
 )
 parser.add_argument(
     "--tautau-sf-unc-down",
     type=float,
-    default=0.2,
+    default=0.036,
     help="absolute down uncertainty on the tautau SF",
+)
+parser.add_argument(
+    "--lnN-template-samples",
+    nargs="*",
+    default=["wjets"],
+    help="Samples (base names, e.g. wjets) whose template systematics (kinematic and weight shifts) "
+    "enter as normalisation only: per channel, the clipped sum(up or down) / sum(nominal) scales the "
+    "nominal shape. For low-MC-statistics samples, where single events make the varied shapes noisy",
 )
 args = parser.parse_args()
 
@@ -284,22 +283,14 @@ MCB_LABEL = "MCBlinded"
 qcd_data_key = "qcd_datadriven"
 blind_window = SHAPE_VAR["blind_window"]
 
-# if args.nTF is None:
-#     if args.regions == "all":
-#         args.nTF = [0, 0, 0, 0]
-#     else:
-#         args.nTF = [0]
-
 print("Transfer factors:", args.nTF)
 if nTF_per_channel is not None:
     print("Per-channel TF orders (overrides --nTF):", nTF_per_channel)
 
-signal_regions = ["pass"] if args.regions == "pass" else args.regions
-if VR_MODE:
-    # fit-role key of the VR pass region (from template "vr", see fit_role_templates); note
-    # "pass" in "vrpass" is True, so it is treated as a pass region everywhere below (signal
-    # kept, pass_only systs - none active in the VR)
-    signal_regions = ["vrpass"]
+# Card pass region(s) (fit-role keys, see fit_role_templates). VR fit: "vrpass" (from template
+# "vr"); note "pass" in "vrpass" is True, so it is treated as a pass region everywhere below
+# (signal kept, pass_only systs - none active in the VR).
+signal_regions = ["vrpass"] if VR_MODE else ["pass"]
 
 
 def card_region(region: str) -> str:
@@ -359,23 +350,21 @@ bg_keys = list(mc_samples.keys())
 if qcd_key in bg_keys:
     logging.info("Using the simulated QCD template")
 
-if args.only_sm:
-    # Important: this only changes which samples some nuisances apply to (via sig_keys_*).
-    # It does NOT change the set of signal processes added to the datacards; see `all_sig_keys` / `--sigs`.
-    sig_keys_ggf = [f"ggfbbtt{channel.key}" for channel in channels]
-    sig_keys_vbf = [f"vbfbbtt{channel.key}" for channel in channels]
-
-all_sig_keys = SIGNALS
+# Signal processes in the cards: the samples of SIGNALS selected by --sigs (default SM_SIGNALS),
+# one process per channel, named <sample><channel> (e.g. ggfbbtthh) as in the HH combination.
 sig_keys = []
 hist_names = {}  # names of hist files for the samples
 
-for key in all_sig_keys:
-    # check in case specific sig samples are specified
+for key in SIGNALS:
     if args.sigs is None or key in args.sigs:
         for channel in channels:
-            # change names to match HH combination convention
             mc_samples[f"{key}{channel.key}"] = mc_samples_sig[key]
             sig_keys.append(f"{key}{channel.key}")
+
+# The same card signal processes split by production mode, for the ggF-/VBF-only theory
+# uncertainties below (pdf_Higgs_ggHH / THU_HH vs pdf_Higgs_qqHH / QCDscale_qqHH).
+ggf_sig_keys = [key for key in sig_keys if key.startswith("ggf")]
+vbf_sig_keys = [key for key in sig_keys if key.startswith("vbf")]
 
 
 all_mc = list(mc_samples.keys())
@@ -410,8 +399,8 @@ nuisance_params = {
     ),
     "pdf_gg": Syst(prior="lnN", samples=ttbar_keys, value=1.042),
     # "pdf_qqbar": Syst(prior="lnN", samples=["ST"], value=1.027),
-    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=sig_keys_ggf, value=1.030),
-    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.021),
+    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=ggf_sig_keys, value=1.030),
+    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.021),
     # TODO: add these for single Higgs backgrounds
     # "pdf_Higgs_gg": Syst(prior="lnN", samples=ggfh_keys, value=1.019),
     "QCDscale_ttbar": Syst(
@@ -423,10 +412,10 @@ nuisance_params = {
         value_down={"ttbarhad": 0.978, "ttbarsl": 0.978, "ttbarll": 0.978},
         diff_samples=True,
     ),
-    "QCDscale_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.0003, value_down=0.9996),
+    "QCDscale_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.0003, value_down=0.9996),
     "THU_HH": Syst(
         prior="lnN",
-        samples=sig_keys_ggf,
+        samples=ggf_sig_keys,
         value={
             "ggfbbtt": 1.06,
             "ggfbbtt-kl0p00": 1.08,
@@ -466,7 +455,6 @@ nuisance_params_dict = {
 # dictionary of correlated shape systematics: name in templates -> name in cards, etc.
 corr_year_shape_systs = {
     # "JES": Syst(name="CMS_scale_j", prior="shape", samples=all_mc),
-    "trigger": Syst(name=f"{CMS_PARAMS_LABEL}_trigger", prior="shape", samples=all_mc),
     # "FSRPartonShower": Syst(name="ps_fsr", prior="shape", samples=sig_keys, samples_corr=True),
     # "ISRPartonShower": Syst(name="ps_isr", prior="shape", samples=sig_keys, samples_corr=True),
     "scale": Syst(
@@ -495,6 +483,20 @@ if args.txbb_sf:
             prior="shape",
             samples=sig_keys + single_h_keys,
             pass_only=True,
+        )
+
+# second trigger leg (HLTs.MENU key) of each channel: its nuisance only acts in that channel
+TRIGGER_LEG2_CHANNEL = {"trigger_ditau": "hh", "trigger_muiso24": "hm", "trigger_ele30": "he"}
+
+if args.trigger_sf:
+    # as HH4b: one shape nuisance on all MC, correlated across years, samples and regions
+    # (template variations "<sample>_trigger_{up,down}", see corrections.apply_trigger_sfs)
+    corr_year_shape_systs["trigger"] = Syst(
+        name=f"{CMS_PARAMS_LABEL}_trigger", prior="shape", samples=all_mc
+    )
+    for skey in TRIGGER_LEG2_CHANNEL:
+        corr_year_shape_systs[skey] = Syst(
+            name=f"{CMS_PARAMS_LABEL}_{skey}", prior="shape", samples=all_mc
         )
 
 uncorr_year_shape_systs = {
@@ -582,7 +584,9 @@ for skey, syst in uncorr_year_shape_systs.items():
 LEGACY_REGION_ALIASES = {"vrpass": "vr", "pass": "sr", "fail": "cr"}  # "vrpass" checked first
 
 
-def read_template_systematics(templates_dir, years, correlations, parameters, *, template_suffix=""):
+def read_template_systematics(
+    templates_dir, years, correlations, parameters, *, template_suffix=""
+):
     """Group manifest entries into shared or year-specific shape nuisances."""
     by_source = {}
     missing_years = []
@@ -607,9 +611,11 @@ def read_template_systematics(templates_dir, years, correlations, parameters, *,
         name = {"JES": "CMS_scale_j", "JER": "CMS_res_j"}.get(
             source, f"{CMS_PARAMS_LABEL}_{source}"
         )
-        groups = {name: by_year} if policy == {"all"} else {
-            f"{name}_{year}": {year: spec} for year, spec in by_year.items()
-        }
+        groups = (
+            {name: by_year}
+            if policy == {"all"}
+            else {f"{name}_{year}": {year: spec} for year, spec in by_year.items()}
+        )
         for name, active_years in groups.items():
             if name not in parameters:
                 parameters[name] = rl.NuisanceParameter(name, "shape")
@@ -715,9 +721,13 @@ def get_year_updown(templates_dict, sample, region, source, active_years):
     """Sum Up/Down across years, varying only eras that declare this sample."""
     return [
         sum(
-            template_variation(regions, region, sample, source, direction, active_years[year]["kind"])
-            if year in active_years and sample in active_years[year]["samples"]
-            else regions[region][sample, ...].values()
+            (
+                template_variation(
+                    regions, region, sample, source, direction, active_years[year]["kind"]
+                )
+                if year in active_years and sample in active_years[year]["samples"]
+                else regions[region][sample, ...].values()
+            )
             for year, regions in templates_dict.items()
         )
         for direction in ("up", "down")
@@ -793,21 +803,27 @@ def fill_regions(
             # Collect variations before creating the TemplateSample, as in HH4b.
             variations = []
             for source, syst in corr_year_shape_systs.items():
-                if not source.startswith("txbb_") or sample_name not in syst.samples:
+                if not source.startswith(("txbb_", "trigger")) or sample_name not in syst.samples:
+                    continue
+                if TRIGGER_LEG2_CHANNEL.get(source, channel.key) != channel.key:
                     continue
                 if syst.pass_only and not pass_region:
                     continue
-                up, down = [
+                up, down = (
                     region_templates[f"{sample_name}_{source}_{d}", ...].values() * rate_sf
                     for d in ("up", "down")
-                ]
+                )
                 variations.append((shape_systs_dict[source], up, down, syst.convert_shape_to_lnN))
 
             for source, active_years, param in template_systs:
                 if not any(sample_name in spec["samples"] for spec in active_years.values()):
                     continue
-                up, down = get_year_updown(templates_dict, sample_name, region, source, active_years)
-                variations.append((param, up * rate_sf, down * rate_sf, False))
+                up, down = get_year_updown(
+                    templates_dict, sample_name, region, source, active_years
+                )
+                # True = lnN (rate only); signals carry the channel suffix (ggfbbtthh), backgrounds not
+                to_lnN = sample_name.removesuffix(channel.key) in args.lnN_template_samples
+                variations.append((param, up * rate_sf, down * rate_sf, to_lnN))
 
             floor_bins = None
             if variations:
@@ -1087,7 +1103,9 @@ def createDatacardAlphabet(
 
 def main(args):
     # Get all analysis subfolders in the templates directory
-    correlations = json.loads(Path(args.syst_correlations).read_text()) if args.syst_correlations else {}
+    correlations = (
+        json.loads(Path(args.syst_correlations).read_text()) if args.syst_correlations else {}
+    )
     match_tag = matched_template_tag(args.ak8_matched_only, args.lepton_matched_only)
     base_templates_dir = Path(args.templates_dir) / match_tag
     template_suffix = f"_{match_tag}" if match_tag else ""
@@ -1212,7 +1230,13 @@ def main(args):
                 if (args.jesr or args.jmsr) and not template_systs:
                     raise ValueError(f"{channel_path}: regenerate templates with --do-jshifts")
                 createDatacardAlphabet(
-                    args, model, sr_key, channel, templates_dict, templates_summed, shape_vars,
+                    args,
+                    model,
+                    sr_key,
+                    channel,
+                    templates_dict,
+                    templates_summed,
+                    shape_vars,
                     template_systs,
                 )
 
