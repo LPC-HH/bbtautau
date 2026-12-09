@@ -32,7 +32,14 @@ from bbtautau.postprocessing.bdt_utils import (
     dataset_id,
 )
 from bbtautau.postprocessing.Samples import CHANNELS
-from bbtautau.userConfig import BDT_EVAL_DIR, DATA_PATHS, LEPTON_CONE_DR, MODEL_DIR
+from bbtautau.userConfig import (
+    APPLY_BB_JMSR,
+    BDT_EVAL_DIR,
+    DATA_PATHS,
+    LEPTON_CONE_DR,
+    MODEL_DIR,
+    TRIGGER_MATCH_LEG2,
+)
 
 base_filters_default = [
     [
@@ -331,11 +338,11 @@ def get_columns(
             ("VBFJetMass", 2),
         ]
 
+    if trig_match or TRIGGER_MATCH_LEG2:  # leg-2 match flags, one per stored lepton/tau slot
+        columns_data += [(col, 2) for col in LEG2_MATCH_COLS.values()]
+
     if trig_match:
         columns_data += [
-            ("ElectronTrigMatchEGamma", 1),
-            ("MuonTrigMatchMuon", 1),
-            ("TauTrigMatchDiTau", 1),
             ("TriggerObjectMatched_ak8FatJet0", 4),
             ("TriggerObjectMatched_ak8FatJet1", 4),
             ("TriggerObjectPt", 4),
@@ -932,6 +939,60 @@ def trigger_masks(
         masks.update(trigger_masks_data(events_dict, year, channel))
 
     return masks
+
+
+# Leg-2 trigger-match flags of the skim per stored slot (2 slots, same order as the Muon* /
+# Electron* / Tau* columns). The flag already includes "path fired" (objects.trig_match_sel).
+LEG2_MATCH_COLS = {
+    "muiso24": "MuonTrigMatchMuon",
+    "ele30": "ElectronTrigMatchEGamma",
+    "ditau": "TauTrigMatchDiTau",
+}
+
+
+def _menu_fired(sample: LoadedSample, year: str, menu_key: str) -> np.ndarray:
+    """OR of the HLT path(s) of one ``HLTs.MENU`` key (data or MC variants)."""
+    kw = {"data_only": True} if sample.sample.isData else {"mc_only": True}
+    hlts = HLTs.resolve_menu(year, menu_key, **kw)
+    return np.sum([sample.get_var(hlt) for hlt in hlts], axis=0).astype(bool)
+
+
+def leg2_match_masks(
+    events_dict: dict[str, LoadedSample], year: str, channel: Channel
+) -> dict[str, np.ndarray]:
+    """Per sample: PNetBB fired OR (leg 2 fired AND matched), see userConfig.TRIGGER_MATCH_LEG2.
+
+    Matched: hm/he = the lepton assigned to the tautau jet (``m_mask`` / ``e_mask``, the lepton of
+    ``corrections._channel_lepton``; the leading stored one if none is assigned); hh = both leading
+    stored taus (slots 0 and 1, the taus of the ditau SF). PNetBB is not matched. Meant to be ANDed
+    with ``trigger_masks``, which keeps its data PD-overlap removal (a lepton / tau PD event is
+    then kept if leg 2 fired and matched and no jet trigger fired). Requires ``leptons_assignment``.
+    """
+    (leg2,) = (key for key in channel.hlt_menu if key != "pnetbb")
+    masks = {}
+    for key, sample in events_dict.items():
+        flags = sample.get_var(LEG2_MATCH_COLS[leg2]).reshape(len(sample.events), 2) == 1
+        if leg2 == "ditau":
+            matched = flags[:, 0] & flags[:, 1]
+        else:
+            lep_mask = sample.m_mask if leg2 == "muiso24" else sample.e_mask
+            idx = np.where(lep_mask.any(axis=1), np.argmax(lep_mask, axis=1), 0)
+            matched = flags[np.arange(len(idx)), idx]
+        masks[key] = _menu_fired(sample, year, "pnetbb") | (
+            _menu_fired(sample, year, leg2) & matched
+        )
+    return masks
+
+
+def apply_leg2_match(
+    events_dict: dict[str, LoadedSample], year: str, channel: Channel
+) -> dict[str, LoadedSample]:
+    """``events_dict`` with the ``leg2_match_masks`` selection (new dict, masks kept); unchanged
+    if ``TRIGGER_MATCH_LEG2`` is off."""
+    if not TRIGGER_MATCH_LEG2:
+        return events_dict
+    masks = leg2_match_masks(events_dict, year, channel)
+    return {key: sample.copy_from_selection(masks[key]) for key, sample in events_dict.items()}
 
 
 def apply_triggers_data(events_dict: dict[str, LoadedSample], year: str, channel: Channel):
@@ -1575,7 +1636,15 @@ def load_data_channel(
 
         derive_variables(events_dict[year])
         bbtautau_assignment(events_dict[year], ttvsbb=ttvsbb)
+        if APPLY_BB_JMSR:  # bb-jet regressed-mass JMS/JMR (nominal correction + variations)
+            from bbtautau.postprocessing.corrections import apply_bb_jmsr
+
+            apply_bb_jmsr(events_dict[year])
         leptons_assignment(events_dict[year], dR_cut=LEPTON_CONE_DR)
+        # leg-2 trigger matching needs the selected lepton, known only now
+        events_dict[year] = apply_leg2_match(events_dict[year], year, channel)
+        if cutflow and TRIGGER_MATCH_LEG2:
+            cutflow.add_cut(events_dict[year], "Leg-2 trigger match", "finalWeight")
         derive_lepton_variables(events_dict[year])
         derive_vbf_variables(events_dict[year])
         if event_sfs:
@@ -1653,6 +1722,10 @@ def load_data_all_channels(
 
         derive_variables(events_dict[year])
         bbtautau_assignment(events_dict[year], ttvsbb=ttvsbb)
+        if APPLY_BB_JMSR:  # bb-jet regressed-mass JMS/JMR (nominal correction + variations)
+            from bbtautau.postprocessing.corrections import apply_bb_jmsr
+
+            apply_bb_jmsr(events_dict[year])
         leptons_assignment(events_dict[year], dR_cut=LEPTON_CONE_DR)
         derive_lepton_variables(events_dict[year])
         derive_vbf_variables(events_dict[year])
@@ -1690,6 +1763,9 @@ def split_channel(
             if not sample.sample.isData or key in channel.data_samples
         }
         masks = trigger_masks(channel_samples, year, channel)
+        if TRIGGER_MATCH_LEG2:
+            match = leg2_match_masks(channel_samples, year, channel)
+            masks = {key: mask & match[key] for key, mask in masks.items()}
         channel_events_dict[year] = {}
         for key, sample in channel_samples.items():
             channel_sample = sample.copy_from_selection(masks[key])
@@ -2012,6 +2088,8 @@ def prepare_systematic_view(events_dict, shift, year, channel, args, models):
     if args.a_priori_channels:
         assign_lepton_channel(view)
         view = filter_samples_by_column(view, "lepton_channel", channel.key)
+    if shift:  # leg-2 match with this view's selected lepton (nominal: done at loading)
+        view = apply_leg2_match(view, year, channel)
     if args.a_priori_production_mode is not None:
         assign_production_mode(
             view,

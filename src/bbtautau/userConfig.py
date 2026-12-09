@@ -152,3 +152,14 @@ WPS_TTPART: dict[str, np.ndarray] = {
         [0.4, 0.806851863861084, 0.9941548109054565, 0.9995246529579163, 0.9998924732208252]
     ),
 }
+
+
+# Correct the bb jet's regressed mass in MC (JMS/JMR placeholder values, see
+# postprocessing/corrections.py BB_JMS / BB_JMR) and add its JMS/JMR variation columns at loading.
+APPLY_BB_JMSR = True
+
+# Leg-2 trigger matching (postprocessing/utils.py leg2_match_masks): an event passes the channel's
+# trigger OR if PNetBB fired (unmatched) OR the second leg fired AND is matched to the selected
+# offline object(s) (hm: the tautau-jet muon, he: the tautau-jet electron, hh: both leading taus),
+# in MC and data alike. False = plain OR of the two HLT bits (pre-2026-12 behaviour).
+TRIGGER_MATCH_LEG2 = True

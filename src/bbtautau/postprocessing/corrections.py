@@ -400,3 +400,78 @@ def apply_trigger_sfs(
         f"Trigger SF {sample.sample.label} ({channel.key}): mean {np.mean(sf):.3f}, "
         f"pnetbb-leg rel. unc. {rel_unc:.3f}"
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# JMS/JMR of the bb-jet regressed mass (ParT massRes x raw jet mass, the fit variable).
+#
+# Placeholder values measured on massRes in a phase space slightly different from ours
+# (provided by L. Mori, 2026-11-24): JMS = 0.978 +- 0.008, JMR = 0.99 +- 0.05, used for every era.
+# Applied as HH4b does (boostedhh/HH4b ``get_jmsr``): the nominal mass is corrected, and the
+# +-1 sigma variations are saved as ``ak8FatJet<mass>_{JMS,JMR}_{up,down}`` columns, which the
+# kinematic-systematics machinery (``systematics.shifted_sample``) picks up with
+# ``--do-jshifts --kinematic-sources ... JMS JMR``. Only the bb-assigned jet is changed: the
+# same column also holds the tautau jet's regressed mass (a BDT input and the channel mass cut).
+# HH4b's smearing can only broaden: a JMR value <= 1 adds no smearing, so with these numbers the
+# nominal JMR is not applied and JMR_down equals the nominal (one-sided JMR).
+# ---------------------------------------------------------------------------------------------
+BB_JMSR_MASS = "ParTmassResApplied"
+BB_JMS = {"nom": 0.978, "down": 0.978 - 0.008, "up": 0.978 + 0.008}
+BB_JMR = {"nom": 0.99, "down": 0.99 - 0.05, "up": 0.99 + 0.05}
+BB_JMSR_SEED = 42  # as HH4b get_jmsr
+
+
+def apply_bb_jmsr(events_dict: dict[str, LoadedSample]):
+    """Correct the bb jet's regressed mass in MC and add the JMS/JMR variation columns.
+
+    Same formulas as ``boostedhh.processors.corrections.get_jmsr`` (HH4b), applied to the
+    bb-assigned slot only (``sample.bb_mask``, so call after ``bbtautau_assignment``). Data is
+    left unchanged. Call once per loaded sample: the nominal column is overwritten.
+    """
+    import random
+
+    from bbtautau.postprocessing.systematics import assign, values
+
+    col = f"ak8FatJet{BB_JMSR_MASS}"
+    jms = (BB_JMS["nom"], BB_JMS["down"], BB_JMS["up"])
+    jmr = (BB_JMR["nom"], BB_JMR["down"], BB_JMR["up"])
+
+    for sample in events_dict.values():
+        if sample.sample.isData or not len(sample.events):
+            continue
+        if sample.bb_mask is None:
+            raise ValueError(f"{sample.sample.label}: apply_bb_jmsr needs the bb/tt assignment")
+        events = sample.events
+        if f"{col}_JMS_up" in {str(c[0] if isinstance(c, tuple) else c) for c in events.columns}:
+            raise ValueError(f"{sample.sample.label}: JMS/JMR already applied")
+
+        mass_all = values(events, col).astype(float)  # (events, jets)
+        bb = np.asarray(sample.bb_mask, dtype=bool)
+        mass = mass_all[bb]  # one bb jet per event
+
+        # --- get_jmsr (boostedhh corrections.py), for the bb jet ---
+        rng = np.random.default_rng(BB_JMSR_SEED)
+        smearing = rng.normal(size=mass.shape)
+        jmr_nom, jmr_down, jmr_up = ((smearing * max(jmr[i] - 1, 0) + 1) for i in range(3))
+        jms_nom, jms_down, jms_up = jms
+        corr_mass_jmr_up = random.gauss(0.0, jmr[2] - 1.0)
+        corr_mass = max(jmr[0] - 1.0, 0.0) / (jmr[2] - 1.0) * corr_mass_jmr_up  # 0 if JMR <= 1
+        mass_jms = mass * jms_nom
+        mass_jmr = mass * jmr_nom
+        shifted = {
+            "": mass * jms_nom * (1.0 + corr_mass),
+            "JMS_down": mass_jmr * jms_down,
+            "JMS_up": mass_jmr * jms_up,
+            "JMR_down": mass_jms * jmr_down,
+            "JMR_up": mass_jms * jmr_up,
+        }
+        # --- end get_jmsr ---
+
+        # keep the padding of empty jet slots untouched (bb slot is always a real jet)
+        nominal_all = mass_all.copy()
+        nominal_all[bb] = shifted[""]
+        for shift in ["JMS_down", "JMS_up", "JMR_down", "JMR_up"]:
+            arr = nominal_all.copy()
+            arr[bb] = shifted[shift]
+            assign(events, f"{col}_{shift}", arr)
+        assign(events, col, nominal_all)

@@ -584,7 +584,13 @@ def require_feature_variations(sample, shift, year, features):
     names = branches(sample.events)
     for feature in features:
         physical = feature.replace("bbFatJet", "ak8FatJet").replace("ttFatJet", "ak8FatJet")
-        affected = physical.startswith("ak8FatJetCA") and source != "UnclusteredEnergy"
+        # JMS/JMR act only on the bb jet's regressed mass (corrections.apply_bb_jmsr), never on
+        # the CA-mass inputs, so the nominal CA branches are the correct ones for them.
+        affected = physical.startswith("ak8FatJetCA") and source not in {
+            "UnclusteredEnergy",
+            "JMS",
+            "JMR",
+        }
         affected |= physical in {"METPt", "METPhi"} and (
             source == "UnclusteredEnergy" or (year == "2024" and source not in {"JMS", "JMR"})
         )
