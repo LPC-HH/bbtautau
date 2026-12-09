@@ -46,8 +46,6 @@ from bbtautau.postprocessing.Samples import (
     CHANNELS,
     SIGNALS,
     SM_SIGNALS,
-    sig_keys_ggf,
-    sig_keys_vbf,
     single_h_keys,
     ttbar_keys,
 )
@@ -125,12 +123,6 @@ parser.add_argument(
 parser.add_argument(
     "--min-qcd-val", default=1e-3, type=float, help="clip the pass QCD to above a minimum value"
 )
-
-# NOTE: --only-sm does NOT filter which signal processes are written into the datacards.
-# The signal processes are controlled by --sigs (default: SIGNALS from `postprocessing/Samples.py`).
-# This flag only restricts some nuisance assignments by redefining `sig_keys_ggf`/`sig_keys_vbf` below.
-add_bool_arg(parser, "only-sm", "Only add SM HH samples", default=False)
-
 parser.add_argument(
     "--sigs",
     default=SM_SIGNALS,
@@ -221,14 +213,14 @@ add_bool_arg(
     parser,
     "txbb-sf",
     "Add per-pT-bin TXbb SF shape nuisances (templates must be made with postprocessing.py --txbb-sf)",
-    default=False,
+    default=True,
 )
 add_bool_arg(
     parser,
     "trigger-sf",
     "Add trigger SF shape nuisances, pnetbb leg + one per second leg (templates must be made with "
     "postprocessing.py --trigger-sf)",
-    default=False,
+    default=True,
 )
 add_bool_arg(
     parser,
@@ -237,15 +229,23 @@ add_bool_arg(
     "and add one correlated asymmetric lnN from --tautau-sf-unc-{up,down}",
     default=False,
 )
-parser.add_argument("--tautau-sf-value", type=float, default=1.0, help="tautau SF central value")
+parser.add_argument("--tautau-sf-value", type=float, default=0.808, help="tautau SF central value")
 parser.add_argument(
-    "--tautau-sf-unc-up", type=float, default=0.2, help="absolute up uncertainty on the tautau SF"
+    "--tautau-sf-unc-up", type=float, default=0.039, help="absolute up uncertainty on the tautau SF"
 )
 parser.add_argument(
     "--tautau-sf-unc-down",
     type=float,
-    default=0.2,
+    default=0.036,
     help="absolute down uncertainty on the tautau SF",
+)
+parser.add_argument(
+    "--lnN-template-samples",
+    nargs="*",
+    default=["wjets"],
+    help="Samples (base names, e.g. wjets) whose template systematics (kinematic and weight shifts) "
+    "enter as normalisation only: per channel, the clipped sum(up or down) / sum(nominal) scales the "
+    "nominal shape. For low-MC-statistics samples, where single events make the varied shapes noisy",
 )
 args = parser.parse_args()
 
@@ -366,23 +366,21 @@ bg_keys = list(mc_samples.keys())
 if qcd_key in bg_keys:
     logging.info("Using the simulated QCD template")
 
-if args.only_sm:
-    # Important: this only changes which samples some nuisances apply to (via sig_keys_*).
-    # It does NOT change the set of signal processes added to the datacards; see `all_sig_keys` / `--sigs`.
-    sig_keys_ggf = [f"ggfbbtt{channel.key}" for channel in channels]
-    sig_keys_vbf = [f"vbfbbtt{channel.key}" for channel in channels]
-
-all_sig_keys = SIGNALS
+# Signal processes in the cards: the samples of SIGNALS selected by --sigs (default SM_SIGNALS),
+# one process per channel, named <sample><channel> (e.g. ggfbbtthh) as in the HH combination.
 sig_keys = []
 hist_names = {}  # names of hist files for the samples
 
-for key in all_sig_keys:
-    # check in case specific sig samples are specified
+for key in SIGNALS:
     if args.sigs is None or key in args.sigs:
         for channel in channels:
-            # change names to match HH combination convention
             mc_samples[f"{key}{channel.key}"] = mc_samples_sig[key]
             sig_keys.append(f"{key}{channel.key}")
+
+# The same card signal processes split by production mode, for the ggF-/VBF-only theory
+# uncertainties below (pdf_Higgs_ggHH / THU_HH vs pdf_Higgs_qqHH / QCDscale_qqHH).
+ggf_sig_keys = [key for key in sig_keys if key.startswith("ggf")]
+vbf_sig_keys = [key for key in sig_keys if key.startswith("vbf")]
 
 
 all_mc = list(mc_samples.keys())
@@ -417,8 +415,8 @@ nuisance_params = {
     ),
     "pdf_gg": Syst(prior="lnN", samples=ttbar_keys, value=1.042),
     # "pdf_qqbar": Syst(prior="lnN", samples=["ST"], value=1.027),
-    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=sig_keys_ggf, value=1.030),
-    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.021),
+    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=ggf_sig_keys, value=1.030),
+    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.021),
     # TODO: add these for single Higgs backgrounds
     # "pdf_Higgs_gg": Syst(prior="lnN", samples=ggfh_keys, value=1.019),
     "QCDscale_ttbar": Syst(
@@ -430,10 +428,10 @@ nuisance_params = {
         value_down={"ttbarhad": 0.978, "ttbarsl": 0.978, "ttbarll": 0.978},
         diff_samples=True,
     ),
-    "QCDscale_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.0003, value_down=0.9996),
+    "QCDscale_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.0003, value_down=0.9996),
     "THU_HH": Syst(
         prior="lnN",
-        samples=sig_keys_ggf,
+        samples=ggf_sig_keys,
         value={
             "ggfbbtt": 1.06,
             "ggfbbtt-kl0p00": 1.08,
@@ -839,7 +837,9 @@ def fill_regions(
                 up, down = get_year_updown(
                     templates_dict, sample_name, region, source, active_years
                 )
-                variations.append((param, up * rate_sf, down * rate_sf, False))
+                # True = lnN (rate only); signals carry the channel suffix (ggfbbtthh), backgrounds not
+                to_lnN = sample_name.removesuffix(channel.key) in args.lnN_template_samples
+                variations.append((param, up * rate_sf, down * rate_sf, to_lnN))
 
             floor_bins = None
             if variations:
