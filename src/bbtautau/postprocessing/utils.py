@@ -416,6 +416,125 @@ def get_columns(
     return columns
 
 
+# ---------------------------------------------------------------------------------------------
+# Stitching of the open-ended 2024 V->qq samples (method: HH4b 0b1c94f, PtqqStitch(mode="range")).
+#
+# The 2024 (Summer24, NanoAOD v15) {W,Z}to2Q-2Jets_PTQQ-X samples are generated with LHE V pT > X
+# and NO upper edge, so they overlap; summing them double counts V->qq above 200 GeV. (2022-2023
+# have closed PTQQ-XtoY bins and are not touched.) Here each sample keeps only the events with
+# LHE V pT (GenVLHEPt) in its own range [X, next threshold) (the highest: >= X), and is normalised
+# to sigma_X x f, f = its fraction of generated events (sum of genWeight) in that range, using the
+# skimmer's per-LHE-V-pT-bin totals (bbtautauSkimmer.lhevpt_totals, over all generated events).
+#
+# After boostedhh's _normalize_weights, the events of the range sum to sigma_X L F, with
+# F = sum_range np_nominal_lhevpt / np_nominal (np includes pileup/PS weights, so F != f), hence
+# the weights are multiplied by f / F. A norm-preserving variation s normalised by its own total
+# np_s gets f / F_s (F_s from np_s_lhevpt), so it keeps the same normalisation as the nominal.
+#
+# Wto2Q-2Jets_PTQQ-600 (2024) is not used (range None: all its events are dropped): it was
+# generated with the LHE V pT filter at 400 GeV, not 600 (INVALID in DAS, as found in HH4b; here
+# 49% of its generated events have LHE V pT in [400, 600)). W above 400 GeV comes from W-400 alone.
+# ---------------------------------------------------------------------------------------------
+PTQQ_STITCH_RANGES = {
+    "2024": {
+        "Wto2Q-2Jets_PTQQ-100": (100.0, 200.0),
+        "Wto2Q-2Jets_PTQQ-200": (200.0, 400.0),
+        "Wto2Q-2Jets_PTQQ-400": (400.0, np.inf),
+        "Wto2Q-2Jets_PTQQ-600": None,
+        "Zto2Q-2Jets_PTQQ-100": (100.0, 200.0),
+        "Zto2Q-2Jets_PTQQ-200": (200.0, 400.0),
+        "Zto2Q-2Jets_PTQQ-400": (400.0, 600.0),
+        "Zto2Q-2Jets_PTQQ-600": (600.0, np.inf),
+    }
+}
+LHEVPT_EDGES = np.arange(0.0, 2001.0, 10.0)  # = bbtautauSkimmer.LHEVPT_EDGES
+LHEVPT_COLUMN = "GenVLHEPt"
+
+
+def needs_ptqq_stitch(year: str, dataset: str) -> bool:
+    return dataset in PTQQ_STITCH_RANGES.get(year, {})
+
+
+def apply_ptqq_stitch(
+    events: pd.DataFrame, year: str, dataset: str, totals: dict, own_total: Iterable[str] = ()
+) -> pd.DataFrame:
+    """Range stitch of one open-ended 2024 PTQQ sample (see the comment above); a no-op for any
+    other dataset. Call after boostedhh's ``_normalize_weights``. ``own_total``: the variation
+    labels (e.g. "pileupUp") that ``_normalize_weights`` divided by their own np_<label>.
+    Returns the events in the sample's LHE V pT range, with rescaled weights."""
+    if not needs_ptqq_stitch(year, dataset):
+        return events
+    if PTQQ_STITCH_RANGES[year][dataset] is None:
+        print(f"PTQQ stitch {year} {dataset}: sample not used, all its events dropped")
+        return events.iloc[:0]
+    lo, hi = PTQQ_STITCH_RANGES[year][dataset]
+
+    # totals bins: [0] underflow, [k] = [edges[k-1], edges[k]), [-1] overflow (>= 2000)
+    k_lo = int(np.searchsorted(LHEVPT_EDGES, lo, side="right"))
+    k_hi = (
+        len(LHEVPT_EDGES) + 1 if np.isinf(hi) else int(np.searchsorted(LHEVPT_EDGES, hi, "right"))
+    )
+    if "genweight_lhevpt" not in totals:
+        raise ValueError(f"{dataset}: no per-LHE-V-pT-bin totals in the pickles, cannot stitch")
+    gen = np.asarray(totals["genweight_lhevpt"], dtype=np.float64)
+    f = gen[k_lo:k_hi].sum() / gen.sum()
+
+    factor = {}
+    for label in ["nominal", *own_total]:
+        per_bin = np.asarray(totals[f"np_{label}_lhevpt"], dtype=np.float64)
+        factor[label] = f / (per_bin[k_lo:k_hi].sum() / totals[f"np_{label}"])
+
+    v = events[LHEVPT_COLUMN].to_numpy().reshape(len(events), -1)[:, 0]
+    events = events.loc[(v >= lo) & (v < hi)].reset_index(drop=True)
+
+    # every xsec-scaled weight column (not the unscaled "weight_noxsec"/"weight_nonorm" checks)
+    for col in events.columns.get_level_values(0).unique():
+        if col in {"weight", "finalWeight"} or (
+            col.startswith("weight_") and "noxsec" not in col and "nonorm" not in col
+        ):
+            label = col.removeprefix("weight_")
+            events[col] = events[col].to_numpy() * factor.get(label, factor["nominal"])
+
+    print(
+        f"PTQQ stitch {year} {dataset}: LHE V pT [{lo:g}, {hi:g}), f={f:.4g}, "
+        f"factor={factor['nominal']:.4g}, {len(events)} events kept"
+    )
+    return events
+
+
+# 2022-2023 W->qq PTQQ: the XSDB cross sections used at skim time (boostedhh xsecs.py) are 2x the
+# physical ones, because the MadGraph cards list each W charge twice (HH4b commit 0b1c94f). Seen
+# here too: the 2022 bins sum to ~2.05x the 2024 W->qq cross section above the same V pT. Applied
+# at load time (the skims are not changed); to re-check if the samples/gridpacks get fixed.
+W_XSEC_FIX_YEARS = ("2022", "2022EE", "2023", "2023BPix")
+W_XSEC_FIX_FACTOR = 0.5
+
+
+def apply_w_xsec_correction(events: pd.DataFrame, year: str, dataset: str) -> pd.DataFrame:
+    """Scale the xsec-normalised weights of 2022-2023 Wto2Q-2Jets_PTQQ-* by W_XSEC_FIX_FACTOR."""
+    if year not in W_XSEC_FIX_YEARS or not dataset.startswith("Wto2Q-2Jets_PTQQ-"):
+        return events
+    # same columns as apply_ptqq_stitch: every xsec-scaled weight, not weight_noxsec / weight_nonorm
+    for col in events.columns.get_level_values(0).unique():
+        if col in {"weight", "finalWeight"} or (
+            col.startswith("weight_") and "noxsec" not in col and "nonorm" not in col
+        ):
+            events[col] = events[col] * W_XSEC_FIX_FACTOR
+    return events
+
+
+def _own_total_labels(events: pd.DataFrame, weight_shifts) -> list[str]:
+    """Variations that boostedhh's ``_normalize_weights`` divides by their own np_<label>."""
+    if not weight_shifts:
+        return []
+    return [
+        wvar + shift
+        for wvar in weight_shifts
+        if f"weight_{wvar}Up" in events and wvar in utils.norm_preserving_weights
+        for shift in ["Up", "Down"]
+    ]
+
+
 def load_sample_with_dataset_id(
     sample: Sample,
     year: str,
@@ -450,9 +569,26 @@ def load_sample_with_dataset_id(
     events_list = []
     for dataset in datasets:
         single = dataclasses.replace(sample, selector=f"^{re.escape(dataset)}$")
+        stitch = needs_ptqq_stitch(year, dataset) and not sample.isData
+        extra_col = utils.format_columns([(LHEVPT_COLUMN, 1)])
+        if stitch and single.load_columns is not None and extra_col[0] not in single.load_columns:
+            # the stitch needs the LHE V pT; loaded for this dataset only, dropped afterwards
+            single.load_columns = single.load_columns + extra_col
+        else:
+            extra_col = []
         events = utils.load_sample(single, year, paths, filters)
         if events is None:
             continue
+        if stitch:
+            totals = utils.get_pickles(Path(sp) / year / dataset / "pickles", year, dataset)
+            own_total = _own_total_labels(
+                events, single.weight_shifts if single.variations else None
+            )
+            events = apply_ptqq_stitch(events, year, dataset, totals["totals"], own_total)
+            if extra_col:
+                events = events.drop(columns=LHEVPT_COLUMN, level=0)
+        if not sample.isData:
+            events = apply_w_xsec_correction(events, year, dataset)
         events[DATASET_ID_COLUMN] = dataset_id(year, dataset)
         events_list.append(events)
 

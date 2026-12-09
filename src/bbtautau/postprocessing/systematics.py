@@ -498,6 +498,25 @@ def load_sample_with_systematics(
                 else utils.get_nevents(directory / "pickles", year, directory.name)
             )
             assign(frame, "finalWeight", values(frame, "weight") / total)
+        # stitch the open-ended 2024 V->qq PTQQ samples (no-op for every other dataset)
+        from bbtautau.postprocessing.utils import (
+            _own_total_labels,
+            apply_ptqq_stitch,
+            needs_ptqq_stitch,
+        )
+
+        if needs_ptqq_stitch(year, directory.name) and not sample.isData:
+            frame = apply_ptqq_stitch(
+                frame,
+                year,
+                directory.name,
+                totals_file["totals"],
+                _own_total_labels(frame, dict.fromkeys(weight_sources)),
+            )
+        if not sample.isData:  # 2022-2023 W->qq xsec / 2 (no-op elsewhere)
+            from bbtautau.postprocessing.utils import apply_w_xsec_correction
+
+            frame = apply_w_xsec_correction(frame, year, directory.name)
         for branch in requested_weights:
             if not np.isfinite(values(frame, branch)).all():
                 raise ValueError(f"{directory}: non-finite normalized {branch}")
