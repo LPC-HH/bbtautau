@@ -205,6 +205,14 @@ def _channel_key_from_region(region: str, sig_region: str | None) -> str:
     return region[:2]  # legacy: hepass -> he
 
 
+def _shared_fail_region(region: str, prefix: str | None) -> str | None:
+    """Shared fail channel of a per-category fail region (ggfbbtthhfail -> hhfail): cards made
+    since 2026-12-10 have one fail region per channel, common to all signal categories."""
+    if prefix and prefix != VR_PREFIX and region.startswith(prefix) and region.endswith("fail"):
+        return region[len(prefix) :]
+    return None
+
+
 def _load_region_from_root(
     root_file, region: str, shape: str, region_mode: str = "sr"
 ) -> tuple[dict, np.ndarray | None]:
@@ -316,6 +324,11 @@ def load_hists_from_fit(
 
             if use_root and root_file:
                 sample_arrays, bgerr = _load_region_from_root(root_file, region, shape, region_mode)
+                shared = _shared_fail_region(region, sig_region)
+                if not sample_arrays and shared:
+                    sample_arrays, bgerr = _load_region_from_root(
+                        root_file, shared, shape, region_mode
+                    )
                 if not sample_arrays:
                     continue
                 for key in samples_list:
@@ -326,9 +339,15 @@ def load_hists_from_fit(
                     bgerrs[shape][region] = bgerr
                 hists[shape][region] = h
             else:
-                try:
-                    templates = uproot_file[f"{region}_{shape}"]
-                except (KeyError, TypeError):
+                templates = None
+                for name in [region, _shared_fail_region(region, sig_region)]:
+                    try:
+                        templates = uproot_file[f"{name}_{shape}"] if name else None
+                    except (KeyError, TypeError):
+                        continue
+                    if templates is not None:
+                        break
+                if templates is None:
                     continue
                 for key, file_key in HIST_LABEL_MAP_INVERSE.items():
                     if key != data_key and file_key in templates:
