@@ -486,7 +486,13 @@ if args.txbb_sf:
         )
 
 # second trigger leg (HLTs.MENU key) of each channel: its nuisance only acts in that channel
-TRIGGER_LEG2_CHANNEL = {"trigger_ditau": "hh", "trigger_muiso24": "hm", "trigger_ele30": "he"}
+# (+ the tau ID SF of the ditau leg, corrections.TAU_ID_SYST)
+TRIGGER_LEG2_CHANNEL = {
+    "trigger_ditau": "hh",
+    "trigger_muiso24": "hm",
+    "trigger_ele30": "he",
+    "trigger_ditau_tauid": "hh",
+}
 
 if args.trigger_sf:
     # as HH4b: one shape nuisance on all MC, correlated across years, samples and regions
@@ -808,6 +814,13 @@ def fill_regions(
                 if TRIGGER_LEG2_CHANNEL.get(source, channel.key) != channel.key:
                     continue
                 if syst.pass_only and not pass_region:
+                    continue
+                if (
+                    source == "trigger_ditau_tauid"
+                    and f"{sample_name}_{source}_up" not in region_templates.axes[0]
+                ):
+                    # templates made before the tau ID SF was part of the ditau leg
+                    logging.warning(f"No {source} variation for {sample_name} in {region}")
                     continue
                 up, down = (
                     region_templates[f"{sample_name}_{source}_{d}", ...].values() * rate_sf

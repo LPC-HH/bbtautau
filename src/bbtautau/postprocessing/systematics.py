@@ -32,12 +32,18 @@ KINEMATIC_SOURCES = (
     "JMS",
     "JMR",
 )
+# Lepton ID/reco SFs (--event-sfs), named after the per-object skim columns (2 slots, + Up/Down),
+# evaluated on the lepton that defines the a priori channel (``utils.assign_lepton_channel``):
+# the muon in the tautau cone (``sample.m_mask``, hm) for the muon SF; the electron in the cone
+# (``sample.e_mask``) for the electron SFs, only when there is no such muon (he). 1 otherwise, as
+# no other lepton is required by the selection. The tau ID SF is part of the ditau leg of the
+# trigger SF instead (``corrections.apply_trigger_sfs``): the taus are only required there.
 EVENT_SFS = (
-    "ElectronRecoEventSF",
-    "ElectronWP90NoIsoEventSF",
-    "MuonTightIDEventSF",
-    "TauVSjetSFEvent",
+    "MuonTightIDSF",
+    "ElectronRecoSF",
+    "ElectronWP90NoIsoSF",
 )
+EVENT_SF_COL = "__event_sf_{}"  # per-event nominal factor of each applied SF
 DEFAULT_KINEMATIC_SOURCES = KINEMATIC_SOURCES[:8]
 DIRECTIONS = ("up", "down")
 SCHEMA_VERSION = 1
@@ -283,12 +289,35 @@ def shifted_sample(sample, shift):
     return result
 
 
+def channel_lepton_sf(sample, name, suffix=""):
+    """Per-event value of the per-object SF column ``name + suffix`` (suffix "", "Up", "Down") on
+    the channel-defining lepton (see ``EVENT_SFS``); 1 for events without one. Needs
+    ``utils.leptons_assignment`` (``m_mask``/``e_mask``)."""
+    if sample.m_mask is None or sample.e_mask is None:
+        raise ValueError(f"{sample.sample.label}: event SFs need leptons_assignment first")
+    has_muon = sample.m_mask.any(axis=1)
+    if name.startswith("Muon"):
+        mask, active = sample.m_mask, has_muon
+    elif name.startswith("Electron"):
+        mask, active = sample.e_mask, ~has_muon & sample.e_mask.any(axis=1)
+    else:
+        raise ValueError(f"No channel lepton for event SF {name}")
+    per_object = values(sample.events, name + suffix)
+    if per_object.shape != mask.shape:
+        raise ValueError(
+            f"{sample.sample.label}: {name + suffix} {per_object.shape} vs lepton slots"
+        )
+    rows = np.arange(len(mask))
+    return np.where(active, per_object[rows, np.argmax(mask, axis=1)], 1.0)
+
+
 def apply_event_sfs(sample, sf_names):
     """Multiply explicitly selected SFs exactly once, keeping the pre-SF weight.
 
     Call again after overlaying shifted SF columns: reconstructing from the
     stored pre-SF weight handles a zero nominal SF without division by zero.
     This requires finalWeight to EXCLUDE these SFs before the first call.
+    Needs ``utils.leptons_assignment`` of this (possibly shifted) view: see ``channel_lepton_sf``.
     """
     if sample.sample.isData:
         return
@@ -297,10 +326,8 @@ def apply_event_sfs(sample, sf_names):
     names = branches(events)
     for name in sf_names:
         source = shift.rsplit("_", 1)[0]
-        affected = (
-            (name.startswith("Electron") and source.startswith("Electron"))
-            or (name.startswith("Muon") and source.startswith("Muon"))
-            or (name.startswith("Tau") and source == "TES")
+        affected = (name.startswith("Electron") and source.startswith("Electron")) or (
+            name.startswith("Muon") and source.startswith("Muon")
         )
         if affected and f"{name}_{shift}" not in names:
             raise ValueError(f"{sample.sample.label}: missing shifted center {name}_{shift}")
@@ -311,9 +338,10 @@ def apply_event_sfs(sample, sf_names):
     for name in sf_names:
         if name not in branches(events):
             raise ValueError(f"{sample.sample.label}: missing requested event SF {name}")
-        factors[name] = values(events, name)[:, 0]
+        factors[name] = channel_lepton_sf(sample, name)
         if not np.isfinite(factors[name]).all() or (factors[name] < 0).any():
             raise ValueError(f"Invalid SF in {name}")
+        assign(events, EVENT_SF_COL.format(name), factors[name])
     nominal = base.copy()
     for factor in factors.values():
         nominal *= factor
@@ -327,9 +355,15 @@ def apply_event_sfs(sample, sf_names):
                 raise ValueError(
                     f"{sample.sample.label}: missing {branch}; enable --save-systematics"
                 )
-            varied = values(events, branch)[:, 0]
+            varied = channel_lepton_sf(sample, name, direction.title())
+            # a POG unc. >= the SF (e.g. electron reco SF in the barrel-endcap gap, pT ~ 20 GeV)
+            # gives a slightly negative down variation: an SF is >= 0
+            varied = np.maximum(varied, 0.0)
             if not np.isfinite(varied).all() or (varied < 0).any():
-                raise ValueError(f"Invalid SF in {branch}")
+                raise ValueError(
+                    f"{sample.sample.label}: invalid SF in {branch}: "
+                    f"{int((~np.isfinite(varied)).sum())} non-finite, min {np.nanmin(varied)}"
+                )
             weight = base * varied
             for other, factor in factors.items():
                 if other != name:
@@ -344,7 +378,11 @@ def weight_variations(sample, sf_names, weight_sources):
     out = {}
     for source in sf_names:
         out[source] = {d: sample.get_var(f"finalWeight_{source}_{d}") for d in DIRECTIONS}
-    sf_product = np.prod([sample.get_var(name) for name in sf_names], axis=0) if sf_names else 1.0
+    sf_product = (
+        np.prod([sample.get_var(EVENT_SF_COL.format(name)) for name in sf_names], axis=0)
+        if sf_names
+        else 1.0
+    )
     for source in weight_sources:
         names = [f"weight_{source}{d.title()}" for d in DIRECTIONS]
         if any(n not in branches(sample.events) for n in names):

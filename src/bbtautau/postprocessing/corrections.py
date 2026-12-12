@@ -141,9 +141,10 @@ def apply_txbb_sfs(
 # (legs assumed independent, no trigger-object matching).
 #  - eps_pnetbb: HH4b's AK8 maps (``corrections.trigger_SF`` in HH4b), on the bb and tt jets:
 #    eps = 1 - (1 - e(bb))(1 - e(tt)), e(jet) = e(pt, msd) * e(ParT Xbb-vs-QCD).
-#  - eps_leg2: POG data/MC efficiencies on the offline lepton/taus of the skim.
+#  - eps_leg2: POG data/MC efficiencies on the offline lepton/taus of the skim. Ditau: the data
+#    efficiency includes the two taus' DeepTau VSjet ID SFs (the ID is only required on this leg).
 # Uncertainties: HH4b's global stat factor for the pnetbb leg ("trigger"), POG eff variations
-# for the second leg ("trigger_<leg2>").
+# for the second leg ("trigger_<leg2>"), tau ID SF variations ("trigger_ditau_tauid", hh).
 #######################################################################################
 
 TRIGGER_SF_DIR = MAIN_DIR / "SFs" / "trigger" / "hh4b"
@@ -156,6 +157,7 @@ TRIGGER_TXBB_VAR = "ParTXbbvsQCD"  # Xbb / (Xbb + QCD), the input of HH4b's txbb
 MUON_TRIGGER_CORR = "NUM_IsoMu24_DEN_CutBasedIdTight_and_PFIsoTight"  # as bbtautauSkimmer.py
 ELECTRON_TRIGGER_PATH = "HLT_SF_Ele30_TightID"  # as boostedhh get_electron_trigger_sfs
 TAU_TRIGGER_WP = "Medium"  # as boostedhh get_tau_trigger_sf (dm = -1, inclusive)
+TAU_ID_SYST = "trigger_ditau_tauid"  # tau ID SF variation in the ditau leg (hh only)
 
 
 def trigger_leg2(channel: Channel) -> str:
@@ -337,6 +339,17 @@ def _leg2_effs(sample: LoadedSample, year: str, leg2: str) -> dict[str, np.ndarr
                     for pt in pts
                 ]
                 effs[f"{dm}{shift}"] = eff_taus[0] * eff_taus[1]
+        # Tau ID: the two taus must pass DeepTau VSjet Medium only on this leg (leg2_match_masks;
+        # the pnetbb leg has no tau requirement), so its SF scales the leg's data efficiency.
+        # Variations "tauid_{up,down}" on the nominal trigger efficiency.
+        tau_sf = {
+            sfx: sample.get_var(f"TauVSjetSF{sfx}")[:, 0] * sample.get_var(f"TauVSjetSF{sfx}")[:, 1]
+            for sfx in ("", "Up", "Down")
+        }
+        effs["data_tauid_up"] = effs["data"] * tau_sf["Up"]
+        effs["data_tauid_down"] = effs["data"] * tau_sf["Down"]
+        for shift in ("", "_up", "_down"):
+            effs[f"data{shift}"] = effs[f"data{shift}"] * tau_sf[""]
     else:
         raise ValueError(f"No second-leg efficiencies for trigger {leg2}")
 
@@ -395,6 +408,11 @@ def apply_trigger_sfs(
     )
     sample.events[f"{weight_key}_trigger_{leg2}_up"] = orig_weight * (sf + d_up)
     sample.events[f"{weight_key}_trigger_{leg2}_down"] = orig_weight * (sf - d_down)
+    if leg2 == "ditau":  # tau ID SF of the ditau leg, a separate nuisance
+        for shift in ("up", "down"):
+            sample.events[f"{weight_key}_{TAU_ID_SYST}_{shift}"] = orig_weight * get_sf(
+                l_eff[f"data_tauid_{shift}"], l_eff["mc"]
+            )
 
     print(
         f"Trigger SF {sample.sample.label} ({channel.key}): mean {np.mean(sf):.3f}, "

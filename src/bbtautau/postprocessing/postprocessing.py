@@ -904,9 +904,14 @@ def get_templates(
     trigger_sf_keys, trigger_variations = [], []
     if apply_trigger_sf and not do_jshift:
         trigger_sf_keys = [key for key, s in events_dict.items() if not s.sample.isData]
+        leg2 = corrections.trigger_leg2(channel)
         trigger_variations = [
-            f"trigger{leg}_{shift}"
-            for leg in ["", f"_{corrections.trigger_leg2(channel)}"]
+            f"{syst}_{shift}"
+            for syst in [
+                "trigger",
+                f"trigger_{leg2}",
+                *([corrections.TAU_ID_SYST] if leg2 == "ditau" else []),
+            ]
             for shift in ["down", "up"]
         ]
 

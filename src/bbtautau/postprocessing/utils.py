@@ -340,6 +340,8 @@ def get_columns(
 
     if trig_match or TRIGGER_MATCH_LEG2:  # leg-2 match flags, one per stored lepton/tau slot
         columns_data += [(col, 2) for col in LEG2_MATCH_COLS.values()]
+        # TODO after the re-skim: add (DITAU_L1PT_COL, 2) here (leg2_match_masks applies the ditau
+        # L1 pT cut only if the column is loaded; the systematics loader reads all columns)
 
     if trig_match:
         columns_data += [
@@ -367,6 +369,8 @@ def get_columns(
             ("luminosityBlock", 1),
         ]
     columns_mc = copy.deepcopy(columns_data)
+    if leptons:  # tau ID SF of the ditau trigger leg (corrections._leg2_effs), MC only
+        columns_mc += [(f"TauVSjetSF{sfx}", 2) for sfx in ("", "Up", "Down")]
 
     if all_hlts:
         # Trigger-study mode: load every HLT path in the registry for this year
@@ -948,6 +952,14 @@ LEG2_MATCH_COLS = {
     "ele30": "ElectronTrigMatchEGamma",
     "ditau": "TauTrigMatchDiTau",
 }
+# Ditau L1 fix (TAU POG, Dec 2026): the L1 tau pT thresholds of the DoubleTau triggers differ
+# between data and MC in Run 3 (data/MC disagreement near the Z->tautau peak, mostly 3-prong);
+# fix: require the L1 pT (NanoAOD TrigObj_l1pt) of each matched trigger object >= 34 GeV, in data
+# and MC. Per stored tau slot, the l1pt of its matched ditau trigger object; NOT in the skims yet
+# (to be added to the skimmer, objects.good_taus): applied only if the column is present.
+DITAU_L1PT_COL = "TauTrigMatchDiTauL1Pt"
+DITAU_L1PT_MIN = 34.0
+_WARNED_ONCE: set[str] = set()  # warnings issued once per process
 
 
 def _menu_fired(sample: LoadedSample, year: str, menu_key: str) -> np.ndarray:
@@ -974,6 +986,16 @@ def leg2_match_masks(
         flags = sample.get_var(LEG2_MATCH_COLS[leg2]).reshape(len(sample.events), 2) == 1
         if leg2 == "ditau":
             matched = flags[:, 0] & flags[:, 1]
+            if DITAU_L1PT_COL in sample.events:
+                l1pt = sample.get_var(DITAU_L1PT_COL).reshape(len(sample.events), 2)
+                matched &= (l1pt >= DITAU_L1PT_MIN).all(axis=1)
+            elif DITAU_L1PT_COL not in _WARNED_ONCE:
+                warnings.warn(
+                    f"No {DITAU_L1PT_COL} in the skims: ditau L1 pT >= {DITAU_L1PT_MIN} GeV "
+                    "fix NOT applied (needs a re-skim)",
+                    stacklevel=2,
+                )
+                _WARNED_ONCE.add(DITAU_L1PT_COL)
         else:
             lep_mask = sample.m_mask if leg2 == "muiso24" else sample.e_mask
             idx = np.where(lep_mask.any(axis=1), np.argmax(lep_mask, axis=1), 0)
