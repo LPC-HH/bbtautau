@@ -1706,6 +1706,7 @@ def load_data_all_channels(
     load_systematics: bool = False,
     event_sfs: tuple = (),
     weight_sources: tuple = (),
+    data_paths: dict | None = None,
     **kwargs,
 ) -> dict[str, dict[str, LoadedSample]]:
     """Load data for all years and signals once for several channels, with a priori channels.
@@ -1728,7 +1729,7 @@ def load_data_all_channels(
 
         events_dict[year] = load_samples(
             year=year,
-            paths=DATA_PATHS[year],
+            paths=(data_paths or DATA_PATHS)[year],
             signals=signals,
             channels=channels,
             filters_dict=filters_dict,

@@ -297,6 +297,7 @@ def main(args: argparse.Namespace):
             skip_empty_mc_subsamples=args.skip_empty_mc_subsamples,
             event_sfs=args.event_sfs,
             weight_sources=args.weight_shifts,
+            data_paths=resolved_data_paths(args),
         )
         for channel in channels:
             events_dict = putils.split_channel(
