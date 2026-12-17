@@ -44,6 +44,12 @@ EVENT_SFS = (
     "ElectronWP90NoIsoSF",
 )
 EVENT_SF_COL = "__event_sf_{}"  # per-event nominal factor of each applied SF
+# JMS/JMR (bb-jet regressed mass, corrections.apply_bb_jmsr): as HH4b, only on processes whose bb
+# jet is a resonance (Higgs/Z): the signals plus these backgrounds. Same values in every era, so
+# correlated across years.
+JMSR_SOURCES = ("JMS", "JMR")
+JMSR_BG_SAMPLES = ("hbb", "zjets")
+YEAR_CORRELATED_SOURCES = ("JES", *JMSR_SOURCES)
 DEFAULT_KINEMATIC_SOURCES = KINEMATIC_SOURCES[:8]
 DIRECTIONS = ("up", "down")
 SCHEMA_VERSION = 1
@@ -403,13 +409,14 @@ def write_manifest(
     lepton_match_summary=None,
 ):
     affected = [k for k, s in samples.items() if not s.sample.isData]
+    resonant = [k for k, s in samples.items() if s.sample.isSignal or k in JMSR_BG_SAMPLES]
     specs = {}
     for source in (*sources, *sf_names, *weight_sources):
         specs[source] = {
             "kind": "kinematic" if source in sources else "weight",
-            "samples": affected,
+            "samples": resonant if source in JMSR_SOURCES else affected,
             # Initial HH4b-like policy. Override after reviewing POG correlation guidance.
-            "correlation": "all" if source == "JES" else "year",
+            "correlation": "all" if source in YEAR_CORRELATED_SOURCES else "year",
         }
     payload = {
         "schema_version": SCHEMA_VERSION,
