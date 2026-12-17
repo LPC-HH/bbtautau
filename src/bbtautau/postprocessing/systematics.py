@@ -8,6 +8,7 @@ No nuisance cross products and no in-place filtering of the source sample.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -31,12 +32,24 @@ KINEMATIC_SOURCES = (
     "JMS",
     "JMR",
 )
+# Lepton ID/reco SFs (--event-sfs), named after the per-object skim columns (2 slots, + Up/Down),
+# evaluated on the lepton that defines the a priori channel (``utils.assign_lepton_channel``):
+# the muon in the tautau cone (``sample.m_mask``, hm) for the muon SF; the electron in the cone
+# (``sample.e_mask``) for the electron SFs, only when there is no such muon (he). 1 otherwise, as
+# no other lepton is required by the selection. The tau ID SF is part of the ditau leg of the
+# trigger SF instead (``corrections.apply_trigger_sfs``): the taus are only required there.
 EVENT_SFS = (
-    "ElectronRecoEventSF",
-    "ElectronWP90NoIsoEventSF",
-    "MuonTightIDEventSF",
-    "TauVSjetSFEvent",
+    "MuonTightIDSF",
+    "ElectronRecoSF",
+    "ElectronWP90NoIsoSF",
 )
+EVENT_SF_COL = "__event_sf_{}"  # per-event nominal factor of each applied SF
+# JMS/JMR (bb-jet regressed mass, corrections.apply_bb_jmsr): as HH4b, only on processes whose bb
+# jet is a resonance (Higgs/Z): the signals plus these backgrounds. Same values in every era, so
+# correlated across years.
+JMSR_SOURCES = ("JMS", "JMR")
+JMSR_BG_SAMPLES = ("hbb", "zjets")
+YEAR_CORRELATED_SOURCES = ("JES", *JMSR_SOURCES)
 DEFAULT_KINEMATIC_SOURCES = KINEMATIC_SOURCES[:8]
 DIRECTIONS = ("up", "down")
 SCHEMA_VERSION = 1
@@ -107,9 +120,7 @@ def validate_shifts(sample, sources):
         if anchor:
             for direction in DIRECTIONS:
                 if f"{anchor}_{source}_{direction}" not in names:
-                    raise ValueError(
-                        f"Missing primary variation {anchor}_{source}_{direction}"
-                    )
+                    raise ValueError(f"Missing primary variation {anchor}_{source}_{direction}")
 
 
 def match_object_slots(events, prefix, shift):
@@ -120,7 +131,7 @@ def match_object_slots(events, prefix, shift):
     if prefix != "ak8FatJet":
         # Older lepton inputs sometimes only provide shifted pT.
         varied = tuple(new if new in names else old for old, new in zip(nominal, varied))
-    missing = sorted(set((*nominal, *varied)) - names)
+    missing = sorted({*nominal, *varied} - names)
     if missing:
         raise ValueError(f"{shift}: missing columns for {prefix} direction matching: {missing}")
 
@@ -271,22 +282,39 @@ def shifted_sample(sample, shift):
         result.events.attrs["kinematic_shift"] = ""
         return result
     suffix = "_" + shift
-    replacements = {
-        n[: -len(suffix)]: n for n in branches(sample.events) if n.endswith(suffix)
-    }
+    replacements = {n[: -len(suffix)]: n for n in branches(sample.events) if n.endswith(suffix)}
     if not replacements:
         raise ValueError(f"{sample.sample.label}: missing {shift}")
     for nominal, varied in replacements.items():
         varied_values = values(sample.events, varied)
-        if (
-            np.issubdtype(varied_values.dtype, np.number)
-            and not np.isfinite(varied_values).all()
-        ):
+        if np.issubdtype(varied_values.dtype, np.number) and not np.isfinite(varied_values).all():
             raise ValueError(f"{sample.sample.label}: non-finite values in {varied}")
         assign(result.events, nominal, varied_values)
     _align_auxiliary_columns(sample.events, result.events, shift, sample.sample.label)
     result.events.attrs["kinematic_shift"] = shift
     return result
+
+
+def channel_lepton_sf(sample, name, suffix=""):
+    """Per-event value of the per-object SF column ``name + suffix`` (suffix "", "Up", "Down") on
+    the channel-defining lepton (see ``EVENT_SFS``); 1 for events without one. Needs
+    ``utils.leptons_assignment`` (``m_mask``/``e_mask``)."""
+    if sample.m_mask is None or sample.e_mask is None:
+        raise ValueError(f"{sample.sample.label}: event SFs need leptons_assignment first")
+    has_muon = sample.m_mask.any(axis=1)
+    if name.startswith("Muon"):
+        mask, active = sample.m_mask, has_muon
+    elif name.startswith("Electron"):
+        mask, active = sample.e_mask, ~has_muon & sample.e_mask.any(axis=1)
+    else:
+        raise ValueError(f"No channel lepton for event SF {name}")
+    per_object = values(sample.events, name + suffix)
+    if per_object.shape != mask.shape:
+        raise ValueError(
+            f"{sample.sample.label}: {name + suffix} {per_object.shape} vs lepton slots"
+        )
+    rows = np.arange(len(mask))
+    return np.where(active, per_object[rows, np.argmax(mask, axis=1)], 1.0)
 
 
 def apply_event_sfs(sample, sf_names):
@@ -295,6 +323,7 @@ def apply_event_sfs(sample, sf_names):
     Call again after overlaying shifted SF columns: reconstructing from the
     stored pre-SF weight handles a zero nominal SF without division by zero.
     This requires finalWeight to EXCLUDE these SFs before the first call.
+    Needs ``utils.leptons_assignment`` of this (possibly shifted) view: see ``channel_lepton_sf``.
     """
     if sample.sample.isData:
         return
@@ -303,27 +332,22 @@ def apply_event_sfs(sample, sf_names):
     names = branches(events)
     for name in sf_names:
         source = shift.rsplit("_", 1)[0]
-        affected = (
-            (name.startswith("Electron") and source.startswith("Electron"))
-            or (name.startswith("Muon") and source.startswith("Muon"))
-            or (name.startswith("Tau") and source == "TES")
+        affected = (name.startswith("Electron") and source.startswith("Electron")) or (
+            name.startswith("Muon") and source.startswith("Muon")
         )
         if affected and f"{name}_{shift}" not in names:
-            raise ValueError(
-                f"{sample.sample.label}: missing shifted center {name}_{shift}"
-            )
+            raise ValueError(f"{sample.sample.label}: missing shifted center {name}_{shift}")
     if "__weight_before_event_sfs" not in branches(events):
         assign(events, "__weight_before_event_sfs", values(events, "finalWeight"))
     base = values(events, "__weight_before_event_sfs")[:, 0]
     factors = {}
     for name in sf_names:
         if name not in branches(events):
-            raise ValueError(
-                f"{sample.sample.label}: missing requested event SF {name}"
-            )
-        factors[name] = values(events, name)[:, 0]
+            raise ValueError(f"{sample.sample.label}: missing requested event SF {name}")
+        factors[name] = channel_lepton_sf(sample, name)
         if not np.isfinite(factors[name]).all() or (factors[name] < 0).any():
             raise ValueError(f"Invalid SF in {name}")
+        assign(events, EVENT_SF_COL.format(name), factors[name])
     nominal = base.copy()
     for factor in factors.values():
         nominal *= factor
@@ -337,9 +361,15 @@ def apply_event_sfs(sample, sf_names):
                 raise ValueError(
                     f"{sample.sample.label}: missing {branch}; enable --save-systematics"
                 )
-            varied = values(events, branch)[:, 0]
+            varied = channel_lepton_sf(sample, name, direction.title())
+            # a POG unc. >= the SF (e.g. electron reco SF in the barrel-endcap gap, pT ~ 20 GeV)
+            # gives a slightly negative down variation: an SF is >= 0
+            varied = np.maximum(varied, 0.0)
             if not np.isfinite(varied).all() or (varied < 0).any():
-                raise ValueError(f"Invalid SF in {branch}")
+                raise ValueError(
+                    f"{sample.sample.label}: invalid SF in {branch}: "
+                    f"{int((~np.isfinite(varied)).sum())} non-finite, min {np.nanmin(varied)}"
+                )
             weight = base * varied
             for other, factor in factors.items():
                 if other != name:
@@ -353,23 +383,17 @@ def weight_variations(sample, sf_names, weight_sources):
         return {}
     out = {}
     for source in sf_names:
-        out[source] = {
-            d: sample.get_var(f"finalWeight_{source}_{d}") for d in DIRECTIONS
-        }
+        out[source] = {d: sample.get_var(f"finalWeight_{source}_{d}") for d in DIRECTIONS}
     sf_product = (
-        np.prod([sample.get_var(name) for name in sf_names], axis=0)
+        np.prod([sample.get_var(EVENT_SF_COL.format(name)) for name in sf_names], axis=0)
         if sf_names
         else 1.0
     )
     for source in weight_sources:
         names = [f"weight_{source}{d.title()}" for d in DIRECTIONS]
         if any(n not in branches(sample.events) for n in names):
-            raise ValueError(
-                f"{sample.sample.label}: missing requested weights {names}"
-            )
-        out[source] = {
-            d: sample.get_var(n) * sf_product for d, n in zip(DIRECTIONS, names)
-        }
+            raise ValueError(f"{sample.sample.label}: missing requested weights {names}")
+        out[source] = {d: sample.get_var(n) * sf_product for d, n in zip(DIRECTIONS, names)}
     return out
 
 
@@ -385,13 +409,14 @@ def write_manifest(
     lepton_match_summary=None,
 ):
     affected = [k for k, s in samples.items() if not s.sample.isData]
+    resonant = [k for k, s in samples.items() if s.sample.isSignal or k in JMSR_BG_SAMPLES]
     specs = {}
     for source in (*sources, *sf_names, *weight_sources):
         specs[source] = {
             "kind": "kinematic" if source in sources else "weight",
-            "samples": affected,
+            "samples": resonant if source in JMSR_SOURCES else affected,
             # Initial HH4b-like policy. Override after reviewing POG correlation guidance.
-            "correlation": "all" if source == "JES" else "year",
+            "correlation": "all" if source in YEAR_CORRELATED_SOURCES else "year",
         }
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -457,16 +482,12 @@ def load_sample_with_systematics(
         if not directory.is_dir():
             continue
         selected = sorted(
-            p
-            for p in directory.iterdir()
-            if p.is_dir() and sample.get_selector(year).match(p.name)
+            p for p in directory.iterdir() if p.is_dir() and sample.get_selector(year).match(p.name)
         )
         if selected:
             break
     if not selected:
-        raise FileNotFoundError(
-            f"No input matched {sample.label} in {roots} for {year}"
-        )
+        raise FileNotFoundError(f"No input matched {sample.label} in {roots} for {year}")
     frames, provenance, skipped = [], [], []
     parquet_filters = None if defer_filters and not sample.isData else filters
     requested_weights = [
@@ -497,9 +518,7 @@ def load_sample_with_systematics(
         parts = [pd.read_parquet(p, filters=parquet_filters) for p in files]
         schemas = [set(p.columns) for p in parts]
         if any(s != schemas[0] for s in schemas[1:]):
-            raise ValueError(
-                f"Mixed parquet schemas in {parquet}; do not mix skim versions"
-            )
+            raise ValueError(f"Mixed parquet schemas in {parquet}; do not mix skim versions")
         frame = pd.concat(parts, ignore_index=True)
         totals_file = utils.get_pickles(directory / "pickles", year, directory.name)
         for branch in requested_weights:
@@ -517,31 +536,50 @@ def load_sample_with_systematics(
             )
         else:
             if weight_sources and not sample.isData:
-                raise ValueError(
-                    f"{directory}: totals are required to normalize weight variations"
-                )
+                raise ValueError(f"{directory}: totals are required to normalize weight variations")
             total = (
                 1
                 if sample.isData
                 else utils.get_nevents(directory / "pickles", year, directory.name)
             )
             assign(frame, "finalWeight", values(frame, "weight") / total)
+        # stitch the open-ended 2024 V->qq PTQQ samples (no-op for every other dataset)
+        from bbtautau.postprocessing.utils import (
+            _own_total_labels,
+            apply_ptqq_stitch,
+            needs_ptqq_stitch,
+        )
+
+        if needs_ptqq_stitch(year, directory.name) and not sample.isData:
+            frame = apply_ptqq_stitch(
+                frame,
+                year,
+                directory.name,
+                totals_file["totals"],
+                _own_total_labels(frame, dict.fromkeys(weight_sources)),
+            )
+        if not sample.isData:  # 2022-2023 W->qq xsec / 2 (no-op elsewhere)
+            from bbtautau.postprocessing.utils import apply_w_xsec_correction
+
+            frame = apply_w_xsec_correction(frame, year, directory.name)
         for branch in requested_weights:
             if not np.isfinite(values(frame, branch)).all():
                 raise ValueError(f"{directory}: non-finite normalized {branch}")
+        # dataset identifier, part of the BDT event key (as utils.load_sample_with_dataset_id)
+        from bbtautau.postprocessing.bdt_utils import DATASET_ID_COLUMN, dataset_id
+
+        frame[DATASET_ID_COLUMN] = dataset_id(year, directory.name)
         frames.append(frame)
-        provenance += [
-            (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in files
-        ]
+        provenance += [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in files]
     if not frames:
-        raise FileNotFoundError(f"No parquet files in any matched {sample.label} subsample for {year}")
+        raise FileNotFoundError(
+            f"No parquet files in any matched {sample.label} subsample for {year}"
+        )
     result = pd.concat(frames, ignore_index=True)
     if defer_filters and not sample.isData:
         result.attrs["systematics_filters"] = filters
     result.attrs["systematics_weight_sources"] = tuple(weight_sources)
-    result.attrs["systematics_dataset"] = hashlib.sha256(
-        repr(provenance).encode()
-    ).hexdigest()[:16]
+    result.attrs["systematics_dataset"] = hashlib.sha256(repr(provenance).encode()).hexdigest()[:16]
     if skipped:
         result.attrs["skipped_empty_mc_subsamples"] = skipped
     return result
@@ -569,10 +607,8 @@ def evaluate_filters(events, filters):
         for column, comparison, value in group:
             key = column
             if key not in events.columns:
-                try:
+                with contextlib.suppress(ValueError, SyntaxError):
                     key = ast.literal_eval(column)
-                except (ValueError, SyntaxError):
-                    pass
             if key not in events.columns and isinstance(key, tuple) and len(key) == 2:
                 branch, slot = key
                 if isinstance(slot, str) and slot.isdecimal():
@@ -592,13 +628,16 @@ def require_feature_variations(sample, shift, year, features):
     source = shift.rsplit("_", 1)[0]
     names = branches(sample.events)
     for feature in features:
-        physical = feature.replace("bbFatJet", "ak8FatJet").replace(
-            "ttFatJet", "ak8FatJet"
-        )
-        affected = physical.startswith("ak8FatJetCA") and source != "UnclusteredEnergy"
+        physical = feature.replace("bbFatJet", "ak8FatJet").replace("ttFatJet", "ak8FatJet")
+        # JMS/JMR act only on the bb jet's regressed mass (corrections.apply_bb_jmsr), never on
+        # the CA-mass inputs, so the nominal CA branches are the correct ones for them.
+        affected = physical.startswith("ak8FatJetCA") and source not in {
+            "UnclusteredEnergy",
+            "JMS",
+            "JMR",
+        }
         affected |= physical in {"METPt", "METPhi"} and (
-            source == "UnclusteredEnergy"
-            or (year == "2024" and source not in {"JMS", "JMR"})
+            source == "UnclusteredEnergy" or (year == "2024" and source not in {"JMS", "JMR"})
         )
         if affected and physical + "_" + shift not in names:
             raise ValueError(

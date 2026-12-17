@@ -205,6 +205,14 @@ def _channel_key_from_region(region: str, sig_region: str | None) -> str:
     return region[:2]  # legacy: hepass -> he
 
 
+def _shared_fail_region(region: str, prefix: str | None) -> str | None:
+    """Shared fail channel of a per-category fail region (ggfbbtthhfail -> hhfail): cards made
+    since 2026-12-10 have one fail region per channel, common to all signal categories."""
+    if prefix and prefix != VR_PREFIX and region.startswith(prefix) and region.endswith("fail"):
+        return region[len(prefix) :]
+    return None
+
+
 def _load_region_from_root(
     root_file, region: str, shape: str, region_mode: str = "sr"
 ) -> tuple[dict, np.ndarray | None]:
@@ -316,6 +324,11 @@ def load_hists_from_fit(
 
             if use_root and root_file:
                 sample_arrays, bgerr = _load_region_from_root(root_file, region, shape, region_mode)
+                shared = _shared_fail_region(region, sig_region)
+                if not sample_arrays and shared:
+                    sample_arrays, bgerr = _load_region_from_root(
+                        root_file, shared, shape, region_mode
+                    )
                 if not sample_arrays:
                     continue
                 for key in samples_list:
@@ -326,9 +339,15 @@ def load_hists_from_fit(
                     bgerrs[shape][region] = bgerr
                 hists[shape][region] = h
             else:
-                try:
-                    templates = uproot_file[f"{region}_{shape}"]
-                except (KeyError, TypeError):
+                templates = None
+                for name in [region, _shared_fail_region(region, sig_region)]:
+                    try:
+                        templates = uproot_file[f"{name}_{shape}"] if name else None
+                    except (KeyError, TypeError):
+                        continue
+                    if templates is not None:
+                        break
+                if templates is None:
                     continue
                 for key, file_key in HIST_LABEL_MAP_INVERSE.items():
                     if key != data_key and file_key in templates:
@@ -404,6 +423,21 @@ def load_hists_from_fit(
     return hists, bgerrs, selection_regions
 
 
+def _auto_sig_scale(h: Hist, sig: str) -> float:
+    """Largest of 1, 2, 5 x 10^n that keeps the scaled signal peak below the max of the
+    background stack and the data, so the signal does not set the y range (min 1)."""
+    samples = list(h.axes[0])
+    if sig not in samples:
+        return 1
+    sig_max = h[sig, ...].values().max()
+    ref = sum(h[b, ...].values() for b in PBG_KEYS if b in samples)
+    ref = max(np.max(ref), h[data_key, ...].values().max() if data_key in samples else 0)
+    if sig_max <= 0 or ref <= sig_max:
+        return 1
+    n = 10 ** np.floor(np.log10(ref / sig_max))
+    return int(max(f * n for f in (1, 2, 5) if f * n * sig_max <= ref))
+
+
 def plot_fits(
     hists,
     bgerrs,
@@ -426,7 +460,6 @@ def plot_fits(
     out_dir.mkdir(exist_ok=True, parents=True)
 
     sig_keys = _sig_keys(sig_region, region_mode)
-    sig_scale_dict = {k: 100 for k in sig_keys}
     prefix = _region_prefix(sig_region, region_mode)
     blind = region_mode != "vr"
 
@@ -438,6 +471,7 @@ def plot_fits(
                 continue
             pass_region = "pass" in region
             ch_key = _channel_key_from_region(region, prefix)
+            sig_scale_dict = {k: _auto_sig_scale(hists[shape][region], k) for k in sig_keys}
             for shape_var in shape_vars:
                 plot_params = {
                     "hists": hists[shape][region],
@@ -449,7 +483,7 @@ def plot_fits(
                     "show": show,
                     "year": "all",  # cards are made with --year all: lumi of all hh_vars.years
                     "region_label": region_label,
-                    "name": str(out_dir / f"{pplotdir}_{shape}_{region}_{shape_var.var}.pdf"),
+                    "name": str(out_dir / f"{pplotdir}_{shape}_{region}_{shape_var.var}.png"),
                     "ratio_ylims": [0, 2],
                     "cmslabel": plabel,
                     "leg_args": {"fontsize": 22, "ncol": 2},
