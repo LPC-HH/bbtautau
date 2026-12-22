@@ -217,27 +217,41 @@ CMS_PARAMS_LABEL="CMS_bbtautau_boosted"
 ccargs=""
 maskunblindedargs=""
 maskblindedargs=""
+# fail regions: one per channel shared by all signal categories (<ch>fail.txt, CreateDatacard since
+# 2026-12-10), or one per category in older cards (<sig><ch>fail.txt)
+fail_prefixes=()
 
-for sig_region in "${SIG_REGIONS[@]}"; do
-    for channel in "${CHANNELS[@]}"; do
-        ccargs+="${sig_region}${channel}fail=${cards_dir}/${sig_region}${channel}fail.txt ${sig_region}${channel}failMCBlinded=${cards_dir}/${sig_region}${channel}failMCBlinded.txt ${sig_region}${channel}pass=${cards_dir}/${sig_region}${channel}pass.txt ${sig_region}${channel}passMCBlinded=${cards_dir}/${sig_region}${channel}passMCBlinded.txt "
-        maskunblindedargs+="mask_${sig_region}${channel}fail=1,mask_${sig_region}${channel}failMCBlinded=0,mask_${sig_region}${channel}pass=1,mask_${sig_region}${channel}passMCBlinded=0,"
-        maskblindedargs+="mask_${sig_region}${channel}fail=0,mask_${sig_region}${channel}failMCBlinded=1,mask_${sig_region}${channel}pass=0,mask_${sig_region}${channel}passMCBlinded=1,"
+for channel in "${CHANNELS[@]}"; do
+    if [ -f "${cards_dir}/${channel}fail.txt" ]; then
+        fail_prefixes+=("${channel}")
+    else
+        for sig_region in "${SIG_REGIONS[@]}"; do
+            fail_prefixes+=("${sig_region}${channel}")
+        done
+    fi
+    for sig_region in "${SIG_REGIONS[@]}"; do
+        ccargs+="${sig_region}${channel}pass=${cards_dir}/${sig_region}${channel}pass.txt ${sig_region}${channel}passMCBlinded=${cards_dir}/${sig_region}${channel}passMCBlinded.txt "
+        maskunblindedargs+="mask_${sig_region}${channel}pass=1,mask_${sig_region}${channel}passMCBlinded=0,"
+        maskblindedargs+="mask_${sig_region}${channel}pass=0,mask_${sig_region}${channel}passMCBlinded=1,"
     done
 done
+
+for fp in "${fail_prefixes[@]}"; do
+    ccargs+="${fp}fail=${cards_dir}/${fp}fail.txt ${fp}failMCBlinded=${cards_dir}/${fp}failMCBlinded.txt "
+    maskunblindedargs+="mask_${fp}fail=1,mask_${fp}failMCBlinded=0,"
+    maskblindedargs+="mask_${fp}fail=0,mask_${fp}failMCBlinded=1,"
+done
+echo "Fail regions: ${fail_prefixes[*]/%/fail}"
 
 
 # freeze fail region qcd params in blinded bins
 setparamsblinded=""
 freezeparamsblinded=""
-for sig_region in "${SIG_REGIONS[@]}"; do
-    for channel in "${CHANNELS[@]}"; do
-        for bin in {5..8}
-        do
-            # would need to use regex here for multiple fail regions
-            setparamsblinded+="${CMS_PARAMS_LABEL}_tf_dataResidual_${sig_region}${channel}Bin${bin}=0,"
-            freezeparamsblinded+="${CMS_PARAMS_LABEL}_tf_dataResidual_${sig_region}${channel}Bin${bin},"
-        done
+for fp in "${fail_prefixes[@]}"; do
+    for bin in {5..8}
+    do
+        setparamsblinded+="${CMS_PARAMS_LABEL}_tf_dataResidual_${fp}Bin${bin}=0,"
+        freezeparamsblinded+="${CMS_PARAMS_LABEL}_tf_dataResidual_${fp}Bin${bin},"
     done
 done
 
@@ -312,7 +326,7 @@ fi
 if [ $limits = 1 ]; then
     echo "Expected limits (MC Unblinded)"
     combine -M AsymptoticLimits -m 125 -d ${wsm_snapshot}.root --snapshotName MultiDimFit -v $verbose -n "$label" \
-    -t 1 --saveWorkspace --saveToys --bypassFrequentistFit --rMax 100 \
+    -t -1 --saveWorkspace --saveToys --bypassFrequentistFit --rMax 100 \
     ${unblindedparams},r=0 -s "$seed" \
     --floatParameters "${freezeparamsblinded},r" --toysFrequentist --run blind 2>&1 | tee $outsdir/${label}AsymptoticLimits.txt
 fi

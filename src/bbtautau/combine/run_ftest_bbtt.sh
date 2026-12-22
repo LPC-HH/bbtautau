@@ -193,7 +193,7 @@ do
         echo "Making Datacard for $model_name (${analysis_name})"
         python3 -u "${SCRIPT_DIR}/../postprocessing/CreateDatacard.py" --templates-dir "${templates_dir}" \
             --model-name "${model_name}" --nTF "${ord}" --cards-dir "${cards_dir}" --year "${year}" \
-            --bmin "${bmin}" -y --regions pass
+            --bmin "${bmin}" -y
     fi
 
     if [ ! -d "${bin_dir}" ]; then

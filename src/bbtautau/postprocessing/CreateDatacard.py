@@ -46,8 +46,6 @@ from bbtautau.postprocessing.Samples import (
     CHANNELS,
     SIGNALS,
     SM_SIGNALS,
-    sig_keys_ggf,
-    sig_keys_vbf,
     single_h_keys,
     ttbar_keys,
 )
@@ -125,12 +123,6 @@ parser.add_argument(
 parser.add_argument(
     "--min-qcd-val", default=1e-3, type=float, help="clip the pass QCD to above a minimum value"
 )
-
-# NOTE: --only-sm does NOT filter which signal processes are written into the datacards.
-# The signal processes are controlled by --sigs (default: SIGNALS from `postprocessing/Samples.py`).
-# This flag only restricts some nuisance assignments by redefining `sig_keys_ggf`/`sig_keys_vbf` below.
-add_bool_arg(parser, "only-sm", "Only add SM HH samples", default=False)
-
 parser.add_argument(
     "--sigs",
     default=SM_SIGNALS,
@@ -168,14 +160,6 @@ parser.add_argument(
     default=None,
     type=str,
     help='Per-channel TF orders: JSON file path or inline JSON. Format: {"ggfbbtt": {"hh": 0, "he": 1, "hm": 0}, "vbfbbtt": {...}}. Overrides --nTF when set.',
-)
-parser.add_argument(
-    "--regions",
-    default=["pass"],
-    nargs="*",
-    type=str,
-    help="regions for which to make cards",
-    choices=["pass"],
 )
 parser.add_argument(
     "--region",
@@ -221,7 +205,14 @@ add_bool_arg(
     parser,
     "txbb-sf",
     "Add per-pT-bin TXbb SF shape nuisances (templates must be made with postprocessing.py --txbb-sf)",
-    default=False,
+    default=True,
+)
+add_bool_arg(
+    parser,
+    "trigger-sf",
+    "Add trigger SF shape nuisances, pnetbb leg + one per second leg (templates must be made with "
+    "postprocessing.py --trigger-sf)",
+    default=True,
 )
 add_bool_arg(
     parser,
@@ -230,15 +221,23 @@ add_bool_arg(
     "and add one correlated asymmetric lnN from --tautau-sf-unc-{up,down}",
     default=False,
 )
-parser.add_argument("--tautau-sf-value", type=float, default=1.0, help="tautau SF central value")
+parser.add_argument("--tautau-sf-value", type=float, default=0.808, help="tautau SF central value")
 parser.add_argument(
-    "--tautau-sf-unc-up", type=float, default=0.2, help="absolute up uncertainty on the tautau SF"
+    "--tautau-sf-unc-up", type=float, default=0.039, help="absolute up uncertainty on the tautau SF"
 )
 parser.add_argument(
     "--tautau-sf-unc-down",
     type=float,
-    default=0.2,
+    default=0.036,
     help="absolute down uncertainty on the tautau SF",
+)
+parser.add_argument(
+    "--lnN-template-samples",
+    nargs="*",
+    default=["wjets"],
+    help="Samples (base names, e.g. wjets) whose template systematics (kinematic and weight shifts) "
+    "enter as normalisation only: per channel, the clipped sum(up or down) / sum(nominal) scales the "
+    "nominal shape. For low-MC-statistics samples, where single events make the varied shapes noisy",
 )
 args = parser.parse_args()
 
@@ -284,22 +283,14 @@ MCB_LABEL = "MCBlinded"
 qcd_data_key = "qcd_datadriven"
 blind_window = SHAPE_VAR["blind_window"]
 
-# if args.nTF is None:
-#     if args.regions == "all":
-#         args.nTF = [0, 0, 0, 0]
-#     else:
-#         args.nTF = [0]
-
 print("Transfer factors:", args.nTF)
 if nTF_per_channel is not None:
     print("Per-channel TF orders (overrides --nTF):", nTF_per_channel)
 
-signal_regions = ["pass"] if args.regions == "pass" else args.regions
-if VR_MODE:
-    # fit-role key of the VR pass region (from template "vr", see fit_role_templates); note
-    # "pass" in "vrpass" is True, so it is treated as a pass region everywhere below (signal
-    # kept, pass_only systs - none active in the VR)
-    signal_regions = ["vrpass"]
+# Card pass region(s) (fit-role keys, see fit_role_templates). VR fit: "vrpass" (from template
+# "vr"); note "pass" in "vrpass" is True, so it is treated as a pass region everywhere below
+# (signal kept, pass_only systs - none active in the VR).
+signal_regions = ["vrpass"] if VR_MODE else ["pass"]
 
 
 def card_region(region: str) -> str:
@@ -359,23 +350,21 @@ bg_keys = list(mc_samples.keys())
 if qcd_key in bg_keys:
     logging.info("Using the simulated QCD template")
 
-if args.only_sm:
-    # Important: this only changes which samples some nuisances apply to (via sig_keys_*).
-    # It does NOT change the set of signal processes added to the datacards; see `all_sig_keys` / `--sigs`.
-    sig_keys_ggf = [f"ggfbbtt{channel.key}" for channel in channels]
-    sig_keys_vbf = [f"vbfbbtt{channel.key}" for channel in channels]
-
-all_sig_keys = SIGNALS
+# Signal processes in the cards: the samples of SIGNALS selected by --sigs (default SM_SIGNALS),
+# one process per channel, named <sample><channel> (e.g. ggfbbtthh) as in the HH combination.
 sig_keys = []
 hist_names = {}  # names of hist files for the samples
 
-for key in all_sig_keys:
-    # check in case specific sig samples are specified
+for key in SIGNALS:
     if args.sigs is None or key in args.sigs:
         for channel in channels:
-            # change names to match HH combination convention
             mc_samples[f"{key}{channel.key}"] = mc_samples_sig[key]
             sig_keys.append(f"{key}{channel.key}")
+
+# The same card signal processes split by production mode, for the ggF-/VBF-only theory
+# uncertainties below (pdf_Higgs_ggHH / THU_HH vs pdf_Higgs_qqHH / QCDscale_qqHH).
+ggf_sig_keys = [key for key in sig_keys if key.startswith("ggf")]
+vbf_sig_keys = [key for key in sig_keys if key.startswith("vbf")]
 
 
 all_mc = list(mc_samples.keys())
@@ -410,8 +399,8 @@ nuisance_params = {
     ),
     "pdf_gg": Syst(prior="lnN", samples=ttbar_keys, value=1.042),
     # "pdf_qqbar": Syst(prior="lnN", samples=["ST"], value=1.027),
-    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=sig_keys_ggf, value=1.030),
-    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.021),
+    "pdf_Higgs_ggHH": Syst(prior="lnN", samples=ggf_sig_keys, value=1.030),
+    "pdf_Higgs_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.021),
     # TODO: add these for single Higgs backgrounds
     # "pdf_Higgs_gg": Syst(prior="lnN", samples=ggfh_keys, value=1.019),
     "QCDscale_ttbar": Syst(
@@ -423,10 +412,10 @@ nuisance_params = {
         value_down={"ttbarhad": 0.978, "ttbarsl": 0.978, "ttbarll": 0.978},
         diff_samples=True,
     ),
-    "QCDscale_qqHH": Syst(prior="lnN", samples=sig_keys_vbf, value=1.0003, value_down=0.9996),
+    "QCDscale_qqHH": Syst(prior="lnN", samples=vbf_sig_keys, value=1.0003, value_down=0.9996),
     "THU_HH": Syst(
         prior="lnN",
-        samples=sig_keys_ggf,
+        samples=ggf_sig_keys,
         value={
             "ggfbbtt": 1.06,
             "ggfbbtt-kl0p00": 1.08,
@@ -466,7 +455,6 @@ nuisance_params_dict = {
 # dictionary of correlated shape systematics: name in templates -> name in cards, etc.
 corr_year_shape_systs = {
     # "JES": Syst(name="CMS_scale_j", prior="shape", samples=all_mc),
-    "trigger": Syst(name=f"{CMS_PARAMS_LABEL}_trigger", prior="shape", samples=all_mc),
     # "FSRPartonShower": Syst(name="ps_fsr", prior="shape", samples=sig_keys, samples_corr=True),
     # "ISRPartonShower": Syst(name="ps_isr", prior="shape", samples=sig_keys, samples_corr=True),
     "scale": Syst(
@@ -495,6 +483,26 @@ if args.txbb_sf:
             prior="shape",
             samples=sig_keys + single_h_keys,
             pass_only=True,
+        )
+
+# second trigger leg (HLTs.MENU key) of each channel: its nuisance only acts in that channel
+# (+ the tau ID SF of the ditau leg, corrections.TAU_ID_SYST)
+TRIGGER_LEG2_CHANNEL = {
+    "trigger_ditau": "hh",
+    "trigger_muiso24": "hm",
+    "trigger_ele30": "he",
+    "trigger_ditau_tauid": "hh",
+}
+
+if args.trigger_sf:
+    # as HH4b: one shape nuisance on all MC, correlated across years, samples and regions
+    # (template variations "<sample>_trigger_{up,down}", see corrections.apply_trigger_sfs)
+    corr_year_shape_systs["trigger"] = Syst(
+        name=f"{CMS_PARAMS_LABEL}_trigger", prior="shape", samples=all_mc
+    )
+    for skey in TRIGGER_LEG2_CHANNEL:
+        corr_year_shape_systs[skey] = Syst(
+            name=f"{CMS_PARAMS_LABEL}_{skey}", prior="shape", samples=all_mc
         )
 
 uncorr_year_shape_systs = {
@@ -582,7 +590,9 @@ for skey, syst in uncorr_year_shape_systs.items():
 LEGACY_REGION_ALIASES = {"vrpass": "vr", "pass": "sr", "fail": "cr"}  # "vrpass" checked first
 
 
-def read_template_systematics(templates_dir, years, correlations, parameters, *, template_suffix=""):
+def read_template_systematics(
+    templates_dir, years, correlations, parameters, *, template_suffix=""
+):
     """Group manifest entries into shared or year-specific shape nuisances."""
     by_source = {}
     missing_years = []
@@ -607,9 +617,11 @@ def read_template_systematics(templates_dir, years, correlations, parameters, *,
         name = {"JES": "CMS_scale_j", "JER": "CMS_res_j"}.get(
             source, f"{CMS_PARAMS_LABEL}_{source}"
         )
-        groups = {name: by_year} if policy == {"all"} else {
-            f"{name}_{year}": {year: spec} for year, spec in by_year.items()
-        }
+        groups = (
+            {name: by_year}
+            if policy == {"all"}
+            else {f"{name}_{year}": {year: spec} for year, spec in by_year.items()}
+        )
         for name, active_years in groups.items():
             if name not in parameters:
                 parameters[name] = rl.NuisanceParameter(name, "shape")
@@ -715,9 +727,13 @@ def get_year_updown(templates_dict, sample, region, source, active_years):
     """Sum Up/Down across years, varying only eras that declare this sample."""
     return [
         sum(
-            template_variation(regions, region, sample, source, direction, active_years[year]["kind"])
-            if year in active_years and sample in active_years[year]["samples"]
-            else regions[region][sample, ...].values()
+            (
+                template_variation(
+                    regions, region, sample, source, direction, active_years[year]["kind"]
+                )
+                if year in active_years and sample in active_years[year]["samples"]
+                else regions[region][sample, ...].values()
+            )
             for year, regions in templates_dict.items()
         )
         for direction in ("up", "down")
@@ -793,21 +809,34 @@ def fill_regions(
             # Collect variations before creating the TemplateSample, as in HH4b.
             variations = []
             for source, syst in corr_year_shape_systs.items():
-                if not source.startswith("txbb_") or sample_name not in syst.samples:
+                if not source.startswith(("txbb_", "trigger")) or sample_name not in syst.samples:
+                    continue
+                if TRIGGER_LEG2_CHANNEL.get(source, channel.key) != channel.key:
                     continue
                 if syst.pass_only and not pass_region:
                     continue
-                up, down = [
+                if (
+                    source == "trigger_ditau_tauid"
+                    and f"{sample_name}_{source}_up" not in region_templates.axes[0]
+                ):
+                    # templates made before the tau ID SF was part of the ditau leg
+                    logging.warning(f"No {source} variation for {sample_name} in {region}")
+                    continue
+                up, down = (
                     region_templates[f"{sample_name}_{source}_{d}", ...].values() * rate_sf
                     for d in ("up", "down")
-                ]
+                )
                 variations.append((shape_systs_dict[source], up, down, syst.convert_shape_to_lnN))
 
             for source, active_years, param in template_systs:
                 if not any(sample_name in spec["samples"] for spec in active_years.values()):
                     continue
-                up, down = get_year_updown(templates_dict, sample_name, region, source, active_years)
-                variations.append((param, up * rate_sf, down * rate_sf, False))
+                up, down = get_year_updown(
+                    templates_dict, sample_name, region, source, active_years
+                )
+                # True = lnN (rate only); signals carry the channel suffix (ggfbbtthh), backgrounds not
+                to_lnN = sample_name.removesuffix(channel.key) in args.lnN_template_samples
+                variations.append((param, up * rate_sf, down * rate_sf, to_lnN))
 
             floor_bins = None
             if variations:
@@ -913,17 +942,28 @@ def fill_regions(
 
 def alphabet_fit(
     model: rl.Model,
-    sr_key: str,
+    fail_prefix: str,
     channel: Channel,
-    shape_vars: list[ShapeVar],
-    templates_summed: dict,
+    shape_vars: dict[str, list[ShapeVar]],
+    fail_templates_summed: dict,
+    pass_templates_summed: dict[str, dict],
     scale: float | None = None,
     min_qcd_val: float | None = None,
     unblinded: bool = False,
 ):
+    """Data-driven QCD: one fail region per channel (``<fail_prefix><ch>fail``) with one set of
+    free per-bin QCD parameters, shared by every signal category; each category's pass region
+    (``<sr_key><ch>pass``) gets its own transfer factor applied to that shared fail QCD.
+
+    Args:
+        fail_prefix: prefix of the shared fail channel ("" in the SR fit, "vr" in the VR fit)
+        shape_vars: per signal category, its shape vars (TF orders may differ per category)
+        fail_templates_summed: templates (summed over years) providing the fail region
+        pass_templates_summed: per signal category, its templates providing the pass region(s)
+    """
     print(model)
 
-    shape_var = shape_vars[0]
+    shape_var = next(iter(shape_vars.values()))[0]
     m_obs = rl.Observable(shape_var.name, shape_var.bins)
 
     ##########################
@@ -934,7 +974,7 @@ def alphabet_fit(
     qcd_params = np.array(
         [
             rl.IndependentParameter(
-                f"{CMS_PARAMS_LABEL}_tf_dataResidual_{sr_key}{channel.key}Bin{i}", 0
+                f"{CMS_PARAMS_LABEL}_tf_dataResidual_{fail_prefix}{channel.key}Bin{i}", 0
             )
             for i in range(m_obs.nbins)
         ]
@@ -944,7 +984,7 @@ def alphabet_fit(
 
     blind_strs = [""] if unblinded else ["", MCB_LABEL]
     for blind_str in blind_strs:
-        failChName = f"{sr_key}{channel.key}fail{blind_str}".replace("_", "")
+        failChName = f"{fail_prefix}{channel.key}fail{blind_str}".replace("_", "")
         logging.info(f"Setting up fail region {failChName}")
         failCh = model[failChName]
 
@@ -992,102 +1032,133 @@ def alphabet_fit(
     ##########################
 
     # Can count the bkg just once for all signal regions
-    data_qcd_fail = templates_summed["fail"][data_key, :].sum().value - np.sum(
-        [templates_summed["fail"][bg_key, :].sum().value for bg_key in bg_keys]
+    data_qcd_fail = fail_templates_summed["fail"][data_key, :].sum().value - np.sum(
+        [fail_templates_summed["fail"][bg_key, :].sum().value for bg_key in bg_keys]
     )
 
-    for sr in signal_regions:
-        # QCD overall pass / fail efficiency
-
-        data_qcd_pass = templates_summed[sr][data_key, :].sum().value - TAUTAU_SF * np.sum(
-            [templates_summed[sr][bg_key, :].sum().value for bg_key in bg_keys]
-        )
-
-        print(data_qcd_pass, data_qcd_fail)
-        qcd_eff = data_qcd_pass / data_qcd_fail
-        # qcd_eff = (
-        #     templates_summed[sr][qcd_key, :].sum().value
-        #     / templates_summed["fail"][qcd_key, :].sum().value
-        # )
-        logging.info(f"qcd eff {qcd_eff:.8f}")
-
-        # transfer factor
-        tf_dataResidual = rl.BasisPoly(
-            f"{CMS_PARAMS_LABEL}_tf_dataResidual_{sr_key}{channel.key}{card_region(sr)}",
-            (shape_var.orders[sr],),
-            [shape_var.name],
-            basis="Bernstein",
-            limits=(-20, 20),
-            square_params=True,
-        )
-        tf_dataResidual_params = tf_dataResidual(shape_var.scaled)
-        tf_params_pass = qcd_eff * tf_dataResidual_params  # scale params initially by qcd eff
-
-        for blind_str in blind_strs:
-            passChName = f"{sr_key}{channel.key}{card_region(sr)}{blind_str}".replace("_", "")
-            passCh = model[passChName]
-
-            pass_qcd = rl.TransferFactorSample(
-                f"{passChName}_{CMS_PARAMS_LABEL}_qcd_datadriven",
-                rl.Sample.BACKGROUND,
-                tf_params_pass,
-                fail_qcd_samples[blind_str],
-                min_val=min_qcd_val,
+    for sr_key, templates_summed in pass_templates_summed.items():
+        sr_shape_var = shape_vars[sr_key][0]
+        for sr in signal_regions:
+            # QCD overall pass / fail efficiency
+            data_qcd_pass = templates_summed[sr][data_key, :].sum().value - TAUTAU_SF * np.sum(
+                [templates_summed[sr][bg_key, :].sum().value for bg_key in bg_keys]
             )
-            passCh.addSample(pass_qcd)
+
+            print(sr_key, data_qcd_pass, data_qcd_fail)
+            qcd_eff = data_qcd_pass / data_qcd_fail
+            logging.info(f"{sr_key} qcd eff {qcd_eff:.8f}")
+
+            # transfer factor
+            tf_dataResidual = rl.BasisPoly(
+                f"{CMS_PARAMS_LABEL}_tf_dataResidual_{sr_key}{channel.key}{card_region(sr)}",
+                (sr_shape_var.orders[sr],),
+                [sr_shape_var.name],
+                basis="Bernstein",
+                limits=(-20, 20),
+                square_params=True,
+            )
+            tf_dataResidual_params = tf_dataResidual(sr_shape_var.scaled)
+            tf_params_pass = qcd_eff * tf_dataResidual_params  # scale params initially by qcd eff
+
+            for blind_str in blind_strs:
+                passChName = f"{sr_key}{channel.key}{card_region(sr)}{blind_str}".replace("_", "")
+                passCh = model[passChName]
+
+                pass_qcd = rl.TransferFactorSample(
+                    f"{passChName}_{CMS_PARAMS_LABEL}_qcd_datadriven",
+                    rl.Sample.BACKGROUND,
+                    tf_params_pass,
+                    fail_qcd_samples[blind_str],
+                    min_val=min_qcd_val,
+                )
+                passCh.addSample(pass_qcd)
 
 
 def createDatacardAlphabet(
     args,
     model: rl.Model,
-    sr_key: str,
     channel: rl.Channel,
-    templates_dict: dict,
-    templates_summed: dict,
-    shape_vars: list[ShapeVar],
-    template_systs=(),
+    fail_prefix: str,
+    inputs: dict[str, dict],
 ):
+    """Add one channel to ``model``: the pass region(s) of every signal category in ``inputs``
+    (``{sr_key: {templates_dict, templates_summed, shape_vars, template_systs}}``) and a single
+    shared fail region, filled from the first category (CR/VR are identical in all of them)."""
     # (pass, fail) x (unblinded, blinded)
     blind_strs = [""] if args.unblinded else ["", MCB_LABEL]
+    pass_regions = [f"{sr}{b}" for sr in signal_regions for b in blind_strs]
+    fail_regions = [f"fail{b}" for b in blind_strs]
 
-    regions: list[str] = [
-        f"{pf}{blind_str}" for pf in [*signal_regions, "fail"] for blind_str in blind_strs
-    ]
-
-    # Fill templates per sample, incl. systematics
-    fill_args = [
-        model,
-        sr_key,
-        channel,
-        regions,
-        templates_dict,
-        templates_summed,
+    common_args = [
         mc_samples,
         nuisance_params,
         nuisance_params_dict,
         corr_year_shape_systs,
         shape_systs_dict,
         args.bblite,
-        template_systs,
     ]
 
-    fill_regions(*fill_args)
-    if qcd_key not in bg_keys:
-        alphabet_fit(
+    # Fill templates per sample, incl. systematics
+    for sr_key, inp in inputs.items():
+        fill_regions(
             model,
             sr_key,
             channel,
-            shape_vars,
-            templates_summed,
+            pass_regions,
+            inp["templates_dict"],
+            inp["templates_summed"],
+            *common_args,
+            inp["template_systs"],
+        )
+    fail_inp = next(iter(inputs.values()))
+    fill_regions(
+        model,
+        fail_prefix,
+        channel,
+        fail_regions,
+        fail_inp["templates_dict"],
+        fail_inp["templates_summed"],
+        *common_args,
+        fail_inp["template_systs"],
+    )
+
+    if qcd_key not in bg_keys:
+        alphabet_fit(
+            model,
+            fail_prefix,
+            channel,
+            {k: inp["shape_vars"] for k, inp in inputs.items()},
+            fail_inp["templates_summed"],
+            {k: inp["templates_summed"] for k, inp in inputs.items()},
             args.scale_templates,
             args.min_qcd_val,
             args.unblinded,
         )
 
 
+def check_same_fail(inputs: dict[str, dict], channel_key: str):
+    """The shared fail region is read from the first category: make sure data and backgrounds
+    of the fail region(s) are the same in all of them."""
+    (ref_key, ref), *others = inputs.items()
+    for sr_key, inp in others:
+        for region, h in ref["templates_summed"].items():
+            if not region.startswith("fail"):
+                continue
+            for key in [data_key, *bg_keys]:
+                a = h[key, :].values()
+                b = inp["templates_summed"][region][key, :].values()
+                if not np.allclose(a, b, rtol=1e-6, atol=1e-9):
+                    raise ValueError(
+                        f"{channel_key} {region} {key}: fail templates of {ref_key} and {sr_key} "
+                        "differ; cannot share one fail region"
+                    )
+
+
 def main(args):
     # Get all analysis subfolders in the templates directory
-    correlations = json.loads(Path(args.syst_correlations).read_text()) if args.syst_correlations else {}
+    correlations = (
+        json.loads(Path(args.syst_correlations).read_text()) if args.syst_correlations else {}
+    )
     match_tag = matched_template_tag(args.ak8_matched_only, args.lepton_matched_only)
     base_templates_dir = Path(args.templates_dir) / match_tag
     template_suffix = f"_{match_tag}" if match_tag else ""
@@ -1144,15 +1215,17 @@ def main(args):
                     logging.info("User chose not to process multiple signal regions. Exiting.")
                     break
 
-        # Loop over signal region subfolders (VR: a single model "vr")
-        for sr_key in ["vr"] if VR_MODE else sr_keys:
-            logging.info(f"Processing signal region: {sr_key}")
+        # One model per bmin: every signal category's pass region(s) and, per channel, one fail
+        # region shared by all categories (VR: a single category "vr" with fail = vr<ch>fail)
+        model_sr_keys = ["vr"] if VR_MODE else sr_keys
+        fail_prefix = "vr" if VR_MODE else ""
+        logging.info(f"Signal categories: {model_sr_keys}")
+        model = rl.Model(f"HHModel_{analysis_name}_vr" if VR_MODE else f"HHModel_{analysis_name}")
+        shape_parameters = {}
 
-            # Create a separate model for each analysis/signal region combination
-            model = rl.Model(f"HHModel_{analysis_name}_{sr_key}")
-            shape_parameters = {}
-
-            for channel in channels:
+        for channel in channels:
+            inputs = {}
+            for sr_key in model_sr_keys:
                 # Check if channel directory exists in this analysis
                 if VR_MODE:
                     vr_srcs = [
@@ -1211,33 +1284,46 @@ def main(args):
                 )
                 if (args.jesr or args.jmsr) and not template_systs:
                     raise ValueError(f"{channel_path}: regenerate templates with --do-jshifts")
-                createDatacardAlphabet(
-                    args, model, sr_key, channel, templates_dict, templates_summed, shape_vars,
-                    template_systs,
+                inputs[sr_key] = {
+                    "templates_dict": templates_dict,
+                    "templates_summed": templates_summed,
+                    "shape_vars": shape_vars,
+                    "template_systs": template_systs,
+                }
+
+            if not inputs:
+                continue
+            check_same_fail(inputs, channel.key)
+            createDatacardAlphabet(args, model, channel, fail_prefix, inputs)
+
+        ##############################################
+        # Save model for this analysis
+        ##############################################
+
+        logging.info(f"rendering combine model for {analysis_name}")
+        base_cards_dir = Path(args.cards_dir)
+        out_dir = base_cards_dir / args.model_name / analysis_name
+        if VR_MODE and out_dir.exists():
+            sr_cards = [p.name for p in out_dir.glob("*pass.txt") if not p.name.startswith("vr")]
+            if sr_cards:
+                raise FileExistsError(
+                    f"{out_dir} already has SR cards ({sr_cards[:3]}...); VR cards need their "
+                    "own --model-name, e.g. <TAG>-vr-nTF0"
                 )
+        if not VR_MODE and out_dir.exists():
+            # cards of the old layout (one fail per category) would be picked up by mistake
+            old_fail = [p.name for p in out_dir.glob("*bbtt*fail*.txt")]
+            if old_fail:
+                raise FileExistsError(
+                    f"{out_dir} has per-category fail cards ({old_fail[:3]}...) from the old "
+                    "layout; use a new --model-name"
+                )
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-            ##############################################
-            # Save model for this analysis/signal region
-            ##############################################
+        model.renderCombine(out_dir)
 
-            logging.info(f"rendering combine model for {analysis_name}")
-            base_cards_dir = Path(args.cards_dir)
-            out_dir = base_cards_dir / args.model_name / analysis_name
-            if VR_MODE and out_dir.exists():
-                sr_cards = [
-                    p.name for p in out_dir.glob("*pass.txt") if not p.name.startswith("vr")
-                ]
-                if sr_cards:
-                    raise FileExistsError(
-                        f"{out_dir} already has SR cards ({sr_cards[:3]}...); VR cards need their "
-                        "own --model-name, e.g. <TAG>-vr-nTF0"
-                    )
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            model.renderCombine(out_dir)
-
-            with Path(f"{out_dir}/model.pkl").open("wb") as fout:
-                pickle.dump(model, fout, 2)  # use python 2 compatible protocol
+        with Path(f"{out_dir}/model.pkl").open("wb") as fout:
+            pickle.dump(model, fout, 2)  # use python 2 compatible protocol
 
 
 if __name__ == "__main__":
